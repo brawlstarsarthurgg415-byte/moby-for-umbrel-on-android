@@ -145,3 +145,15 @@ func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
 }
+
+
+func TestEnsureGuestDir(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	if err := EnsureGuestDir(root, "/a/b/c"); err != nil { t.Fatal(err) }
+	if fi, err := os.Stat(filepath.Join(root, "a/b/c")); err != nil || !fi.IsDir() { t.Fatal("nested mount point not created") }
+	if err := os.Symlink(outside, filepath.Join(root, "evil")); err != nil { t.Fatal(err) }
+	if err := EnsureGuestDir(root, "/evil/inside"); err == nil { t.Fatal("must reject symlink path") }
+	if _, err := os.Stat(filepath.Join(outside, "inside")); err == nil { t.Fatal("created outside rootfs") }
+	if err := os.WriteFile(filepath.Join(root, "file"), nil, 0o644); err != nil { t.Fatal(err) }
+	if err := EnsureGuestDir(root, "/file/x"); err == nil { t.Fatal("must reject non-directory path") }
+}
