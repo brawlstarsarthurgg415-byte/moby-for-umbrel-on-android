@@ -23,12 +23,13 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Install proot and busybox for the end-to-end tests
-        run: sudo apt-get update && sudo apt-get install -y proot busybox-static
+      - name: Install proot, busybox and the real dockerode client for the end-to-end tests
+        run: |
+          sudo apt-get update && sudo apt-get install -y proot busybox-static
+          npm install --prefix /tmp/dk dockerode@4
       - name: Format, vet and test (Linux host, not a device test)
         run: |
-          gofmt -w platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose
-          test -z "$(gofmt -l platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose)"
+          test -z "$(gofmt -l platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd platforms/android-termux/images platforms/android-termux/state platforms/android-termux/dockerapi)"
           sh platforms/android-termux/scripts/run-tests.sh
       - name: Build ARM64 binaries (android and linux targets)
         env:
@@ -37,7 +38,7 @@ jobs:
         run: |
           for t in android linux; do
             mkdir -p dist/$t-arm64
-            for c in termux-compose oci-pull termux-engine compat-probe; do
+            for c in termux-compose termux-dockerd oci-pull termux-engine compat-probe; do
               GOOS=$t go build -trimpath -ldflags="-s -w" -o dist/$t-arm64/$c ./platforms/android-termux/cmd/$c
             done
           done

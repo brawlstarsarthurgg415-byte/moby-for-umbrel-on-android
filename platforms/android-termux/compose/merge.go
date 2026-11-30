@@ -36,6 +36,14 @@ func merge(a, b *Service) {
 	set(&a.WorkingDir, b.WorkingDir)
 	set(&a.NetworkMode, b.NetworkMode)
 	set(&a.Platform, b.Platform)
+	set(&a.ContainerName, b.ContainerName)
+	set(&a.Hostname, b.Hostname)
+	if a.Labels == nil {
+		a.Labels = map[string]string{}
+	}
+	for k, v := range b.Labels {
+		a.Labels[k] = v
+	}
 	if b.Command != nil {
 		a.Command = b.Command
 	}

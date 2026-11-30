@@ -140,8 +140,76 @@ func TestEndToEndProot(t *testing.T) {
 	t.Fatalf("volume or env not working; argv=%q rootfs_data=%v host_data=%v log: %s", argv, exists(filepath.Join(rf, "data")), exists(host), b)
 }
 
-
 func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+func TestFileBinds(t *testing.T) {
+	root, host, outside := t.TempDir(), t.TempDir(), t.TempDir()
+	hf := filepath.Join(host, "hosts")
+	_ = os.WriteFile(hf, []byte("127.0.0.1 x\n"), 0o644)
+	a, err := Command(Options{Rootfs: root, Binds: []Bind{{Host: hf, Guest: "/etc/hosts"}}, Argv: []string{"/x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(filepath.Join(root, "etc/hosts")); err != nil || fi.IsDir() {
+		t.Fatal("guest file mount point must be an empty FILE")
+	}
+	if fi, _ := os.Stat(hf); fi.IsDir() {
+		t.Fatal("host file bind must stay a file, not become a directory")
+	}
+	if !strings.Contains(strings.Join(a, " "), hf+":/etc/hosts") {
+		t.Fatalf("bind missing: %v", a)
+	}
+	// an image symlink must never let us create a file outside the rootfs
+	_ = os.Symlink(outside, filepath.Join(root, "evil"))
+	if err := EnsureGuestFile(root, "/evil/x"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "x")); err == nil {
+		t.Fatal("created a file outside the rootfs through a symlink")
+	}
+	_ = os.Mkdir(filepath.Join(root, "dir"), 0o755)
+	if err := EnsureGuestFile(root, "/dir"); err == nil {
+		t.Fatal("must refuse a directory where a file is expected")
+	}
+}
+
+func TestEnsureGuestDir(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	if err := EnsureGuestDir(root, "/a/b/c"); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(filepath.Join(root, "a/b/c")); err != nil || !fi.IsDir() {
+		t.Fatal("nested mount point not created")
+	}
+	// an image symlink must never make us create directories outside rootfs
+	if err := os.Symlink(outside, filepath.Join(root, "evil")); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureGuestDir(root, "/evil/inside"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "inside")); err == nil {
+		t.Fatal("created a directory outside the rootfs through a symlink")
+	}
+	_ = os.WriteFile(filepath.Join(root, "file"), nil, 0o644)
+	if err := EnsureGuestDir(root, "/file/x"); err == nil {
+		t.Fatal("must refuse a non-directory in the path")
+	}
+}
+
+func TestBindValidation(t *testing.T) {
+	root := t.TempDir()
+	for _, g := range []string{"relative/x", "/", "/../x"} {
+		if _, err := Command(Options{Rootfs: root, Binds: []Bind{{Host: t.TempDir(), Guest: g}}, Argv: []string{"/x"}}); err == nil {
+			t.Errorf("guest %q must be refused", g)
+		}
+	}
+	link := filepath.Join(t.TempDir(), "rootlink")
+	_ = os.Symlink(root, link)
+	if _, err := Command(Options{Rootfs: link, Argv: []string{"/x"}}); err == nil {
+		t.Fatal("a rootfs that is a symlink must be refused")
+	}
 }

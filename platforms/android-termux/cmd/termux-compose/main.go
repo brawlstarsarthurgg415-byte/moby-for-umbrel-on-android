@@ -13,14 +13,16 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/moby/moby/v2/platforms/android-termux/compose"
-	"github.com/moby/moby/v2/platforms/android-termux/oci"
+	"github.com/moby/moby/v2/platforms/android-termux/images"
 	"github.com/moby/moby/v2/platforms/android-termux/runner"
+	"github.com/moby/moby/v2/platforms/android-termux/state"
 	"github.com/moby/moby/v2/platforms/android-termux/svc"
 )
 
@@ -30,17 +32,17 @@ func (m *multi) String() string     { return strings.Join(*m, ",") }
 func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
 
 type opts struct {
-	files    multi
-	project  string
-	data     string
-	arch     string
-	pull     bool
-	images   bool
-	envFile  string
-	profiles multi
-	detach bool
+	files      multi
+	project    string
+	data       string
+	arch       string
+	pull       bool
+	images     bool
+	envFile    string
+	profiles   multi
+	detach     bool
 	foreground bool
-	rawArgs []string
+	rawArgs    []string
 }
 
 func main() {
@@ -197,22 +199,58 @@ func cmdCheck(o opts) error {
 
 func stateDir(o opts) string { return filepath.Join(o.data, "projects", o.project) }
 
-func safeName(s string) string {
-	return strings.NewReplacer("/", "_", ":", "_", "@", "_").Replace(s)
+func containerName(project string, s *compose.Service) string {
+	if s.ContainerName != "" {
+		return s.ContainerName
+	}
+	return project + "_" + s.Name + "_1"
+}
+
+// writeHosts gives every service the names of its siblings. Docker has an
+// internal DNS; PRoot shares the phone network, so all names are 127.0.0.1.
+func writeHosts(path string, p *compose.Project, project string) error {
+	names := map[string]bool{}
+	for _, s := range p.Services {
+		if s.ConfigOnly {
+			continue
+		}
+		for _, n := range []string{s.Name, containerName(project, s), s.Hostname} {
+			if n != "" {
+				names[n] = true
+			}
+		}
+	}
+	var list []string
+	for n := range names {
+		list = append(list, n)
+	}
+	sort.Strings(list)
+	body := "127.0.0.1 localhost\n::1 localhost\n127.0.0.1 " + strings.Join(list, " ") + "\n"
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(body), 0o644)
 }
 
 func startDetached(o opts) error {
 	state := stateDir(o)
-	if err := os.MkdirAll(filepath.Join(state, "logs"), 0o755); err != nil { return err }
+	if err := os.MkdirAll(filepath.Join(state, "logs"), 0o755); err != nil {
+		return err
+	}
 	log, err := os.OpenFile(filepath.Join(state, "compose.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	args := append(append([]string(nil), o.rawArgs...), "--foreground")
 	cmd := exec.Command(os.Args[0], args...)
 	cmd.Env = os.Environ()
 	cmd.Stdin = nil
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil { log.Close(); return err }
+	if err := cmd.Start(); err != nil {
+		log.Close()
+		return err
+	}
 	_ = cmd.Process.Release()
 	_ = log.Close()
 	fmt.Printf("started detached supervisor pid=%d; logs: %s\n", cmd.Process.Pid, filepath.Join(state, "compose.log"))
@@ -247,22 +285,18 @@ func cmdUp(o opts) error {
 	if err != nil {
 		return err
 	}
-	layout, err := oci.OpenLayout(filepath.Join(o.data, "oci"))
+	store, err := images.Open(o.data, o.arch)
 	if err != nil {
 		return err
 	}
-	parts := strings.SplitN(o.arch, "/", 2)
-	if len(parts) != 2 {
-		return fmt.Errorf("platform must be OS/ARCH")
-	}
-	reg, err := oci.NewRegistry(layout, oci.PullOptions{PlatformOS: parts[0], PlatformArchitecture: parts[1],
-		MaxBlobBytes: 2 << 30, MaxTotalBytes: 6 << 30})
-	if err != nil {
+	hosts := filepath.Join(sd, "hosts")
+	if err := writeHosts(hosts, p, o.project); err != nil {
 		return err
 	}
 
 	var specs []svc.Spec
 	var blocked []string
+	var conts []state.Container
 	for _, name := range order {
 		s := p.Services[name]
 		if s.ConfigOnly {
@@ -274,7 +308,7 @@ func cmdUp(o opts) error {
 			blocked = append(blocked, name+": "+skip)
 			continue
 		}
-		spec, err := prepare(o, layout, reg, prootBin, feat, s)
+		spec, entry, err := prepare(o, store, prootBin, feat, s, hosts)
 		if err != nil {
 			fmt.Printf("FAIL  %-18s %v\n", name, err)
 			blocked = append(blocked, name+": "+err.Error())
@@ -287,6 +321,18 @@ func cmdUp(o opts) error {
 		spec.LogPath = filepath.Join(sd, "logs", name+".log")
 		spec.Restart = s.Restart
 		specs = append(specs, spec)
+		labels := map[string]string{}
+		for k, val := range s.Labels {
+			labels[k] = val
+		}
+		labels["com.docker.compose.project"] = o.project
+		labels["com.docker.compose.service"] = s.Name
+		labels["com.docker.compose.container-number"] = "1"
+		conts = append(conts, state.Container{
+			ID: state.ContainerID(o.project, s.Name), Name: containerName(o.project, s),
+			Project: o.project, Service: s.Name, ImageRef: entry.Ref, ImageID: entry.ID(),
+			Labels: labels, Created: time.Now().Unix(), Status: "created",
+		})
 	}
 	if len(blocked) > 0 {
 		return fmt.Errorf("startup cancelled; no services were started because %d service(s) are unsupported or failed preparation: %s", len(blocked), strings.Join(blocked, " | "))
@@ -301,13 +347,27 @@ func cmdUp(o opts) error {
 	}
 	_ = os.WriteFile(filepath.Join(sd, "engine.pid"), []byte(strconv.Itoa(os.Getpid())), 0o644)
 	defer os.Remove(filepath.Join(sd, "engine.pid"))
+	defer state.Remove(o.data, o.project) // `down` removes the containers, like docker compose
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	for {
-		b, _ := json.Marshal(sup.Status())
+		st := sup.Status()
+		b, _ := json.Marshal(st)
 		_ = os.WriteFile(filepath.Join(sd, "state.json"), b, 0o644)
+		for i := range conts {
+			for _, x := range st {
+				if x.Name == conts[i].Service {
+					conts[i].Pid, conts[i].ExitCode = x.PID, x.LastExit
+					conts[i].Status = "exited"
+					if x.State == svc.Running {
+						conts[i].Status = "running"
+					}
+				}
+			}
+		}
+		_ = state.Write(o.data, o.project, conts)
 		select {
 		case <-ctx.Done():
 			fmt.Println("stopping...")
@@ -329,43 +389,38 @@ func unsupported(s *compose.Service, v compose.Verdict) string {
 	return ""
 }
 
-func prepare(o opts, layout *oci.Layout, reg *oci.Registry, prootBin string, feat runner.Features, s *compose.Service) (svc.Spec, error) {
+func prepare(o opts, store *images.Store, prootBin string, feat runner.Features, s *compose.Service, hosts string) (svc.Spec, images.Entry, error) {
 	var spec svc.Spec
-	cache := filepath.Join(o.data, "images", safeName(s.Image)+".json")
-	var res oci.PullResult
-	if b, err := os.ReadFile(cache); err == nil && !o.pull {
-		if json.Unmarshal(b, &res) != nil {
-			res = oci.PullResult{}
-		}
-	}
-	if len(res.Layers) == 0 {
-		var err error
-		if res, err = reg.Pull(context.Background(), s.Image); err != nil {
-			return spec, fmt.Errorf("pull %s: %w", s.Image, err)
-		}
-		_ = os.MkdirAll(filepath.Dir(cache), 0o755)
-		b, _ := json.Marshal(res)
-		_ = os.WriteFile(cache, b, 0o644)
-	}
-	img, err := runner.ReadImageConfig(layout, res.Config)
+	entry, err := store.Ensure(context.Background(), s.Image, o.pull)
 	if err != nil {
-		return spec, err
+		return spec, entry, err
 	}
-	rf := filepath.Join(o.data, "rootfs", safeName(s.Image))
-	if err := runner.BuildRootfs(layout, res.Layers, rf); err != nil {
-		return spec, err
+	img, err := runner.ReadImageConfig(store.Layout(), entry.Result.Config)
+	if err != nil {
+		return spec, entry, err
+	}
+	rf := store.RootfsDir(entry.Ref)
+	if err := runner.BuildRootfs(store.Layout(), entry.Result.Layers, rf); err != nil {
+		return spec, entry, err
 	}
 	argv, err := runner.Argv(img, s.Entrypoint, s.Command)
 	if err != nil {
-		return spec, err
+		return spec, entry, err
 	}
 	var binds []runner.Bind
 	for _, v := range s.Volumes {
 		b, err := runner.ParseVolume(v, filepath.Join(o.data, "projects", o.project))
 		if err != nil {
-			return spec, err
+			return spec, entry, err
 		}
 		binds = append(binds, b)
+	}
+	binds = append(binds, runner.Bind{Host: hosts, Guest: "/etc/hosts"})
+	for _, r := range []string{filepath.Join(os.Getenv("PREFIX"), "etc/resolv.conf"), "/etc/resolv.conf"} {
+		if fi, err := os.Stat(r); err == nil && !fi.IsDir() {
+			binds = append(binds, runner.Bind{Host: r, Guest: "/etc/resolv.conf"})
+			break
+		}
 	}
 	wd := s.WorkingDir
 	if wd == "" {
@@ -382,7 +437,7 @@ func prepare(o opts, layout *oci.Layout, reg *oci.Registry, prootBin string, fea
 	cmd, err := runner.Command(runner.Options{ProotPath: prootBin, Features: feat, Rootfs: rf, Binds: binds,
 		WorkingDir: wd, FakeRoot: user == "" || user == "root" || user == "0", QemuUser: qemu, Argv: argv})
 	if err != nil {
-		return spec, err
+		return spec, entry, err
 	}
 	env := runner.MergeEnv(append(os.Environ(), img.Env...), s.Environment)
 	// Android's seccomp interaction blocks PRoot execve on some kernels.
@@ -390,7 +445,7 @@ func prepare(o opts, layout *oci.Layout, reg *oci.Registry, prootBin string, fea
 	if runtime.GOOS == "android" {
 		env = append(env, "PROOT_NO_SECCOMP=1")
 	}
-	return svc.Spec{Name: s.Name, Argv: cmd, Env: env}, nil
+	return svc.Spec{Name: s.Name, Argv: cmd, Env: env}, entry, nil
 }
 
 func cmdDown(o opts) error {
