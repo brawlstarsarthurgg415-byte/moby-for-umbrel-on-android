@@ -51,6 +51,7 @@ jobs:
       - name: Format and test affected Go packages
         run: |
           gofmt -w platforms/android-termux/compose platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd platforms/android-termux/images platforms/android-termux/state platforms/android-termux/dockerapi
-          go test ./platforms/android-termux/compose ./platforms/android-termux/runner ./platforms/android-termux/cmd/termux-compose ./platforms/android-termux/cmd/termux-dockerd ./platforms/android-termux/images ./platforms/android-termux/state ./platforms/android-termux/dockerapi
+          cd platforms/android-termux
+          go test ./...
       - name: Commit applied source changes
         run: git push origin HEAD:claude-docker-layer-integration
