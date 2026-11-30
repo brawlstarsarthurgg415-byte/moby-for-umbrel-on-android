@@ -74,6 +74,7 @@ func Command(o Options) ([]string, error) {
 		args = append(args, "-q", o.QemuUser)
 	}
 	for _, d := range []string{"/dev", "/proc", "/sys"} {
+		if err := EnsureGuestDir(o.Rootfs, d); err != nil { return nil, err }
 		args = append(args, "-b", d)
 	}
 	for _, b := range o.Binds {
@@ -142,4 +143,40 @@ func Detect(proot string) (Features, error) {
 		KillOnExit:   strings.Contains(h, "--kill-on-exit"),
 		Link2Symlink: strings.Contains(h, "--link2symlink"),
 	}, nil
+}
+
+
+// EnsureGuestDir creates a mount point inside rootfs without following symlinks.
+func EnsureGuestDir(rootfs, guest string) error {
+	if !filepath.IsAbs(guest) { return fmt.Errorf("runner: guest path must be absolute: %q", guest) }
+	clean := filepath.Clean(guest)
+	if clean == "/" || clean == "/.." || strings.HasPrefix(clean, "/../") {
+		return fmt.Errorf("runner: unsafe guest mount path %q", guest)
+	}
+	root, err := filepath.Abs(rootfs)
+	if err != nil { return err }
+	st, err := os.Lstat(root)
+	if err != nil { return err }
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return fmt.Errorf("runner: rootfs must be a real directory: %q", root)
+	}
+	target := filepath.Join(root, strings.TrimPrefix(clean, string(filepath.Separator)))
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("runner: guest path escapes rootfs: %q", guest)
+	}
+	cur := root
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." { continue }
+		cur = filepath.Join(cur, part)
+		st, statErr := os.Lstat(cur)
+		if statErr == nil {
+			if st.Mode()&os.ModeSymlink != 0 { return fmt.Errorf("runner: guest mount path crosses symlink: %q", cur) }
+			if !st.IsDir() { return fmt.Errorf("runner: guest mount point is not a directory: %q", cur) }
+			continue
+		}
+		if !os.IsNotExist(statErr) { return statErr }
+		if err := os.Mkdir(cur, 0o755); err != nil && !os.IsExist(err) { return err }
+	}
+	return nil
 }
