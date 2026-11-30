@@ -27,14 +27,30 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-      - name: Apply the reviewed mail patch
-        run: git am --3way docker-layer.patch
+      - name: Apply Claude patch and resolve known overlapping files
+        run: |
+          if git am --3way docker-layer.patch; then
+            echo "Patch applied cleanly."
+          else
+            conflicts="$(git diff --name-only --diff-filter=U)"
+            printf 'Conflicting files:\n%s\n' "$conflicts"
+            expected="$(printf '%s\n' '.github/workflows/android-termux-tools.yml' 'platforms/android-termux/cmd/termux-compose/main.go' | sort)"
+            actual="$(printf '%s\n' "$conflicts" | sort)"
+            if [ "$actual" != "$expected" ]; then
+              echo "Unexpected conflict set; refusing automatic resolution."
+              git am --abort
+              exit 1
+            fi
+            # These two files are intentionally replaced by the patch versions:
+            # the compose entry point and its build workflow are part of the
+            # Docker API/state integration, not optional changes.
+            git checkout --theirs -- .github/workflows/android-termux-tools.yml platforms/android-termux/cmd/termux-compose/main.go
+            git add .github/workflows/android-termux-tools.yml platforms/android-termux/cmd/termux-compose/main.go
+            git am --continue
+          fi
       - name: Format and test affected Go packages
         run: |
-          gofmt -w platforms/android-termux/compose platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd
-          go test ./platforms/android-termux/compose ./platforms/android-termux/runner ./platforms/android-termux/cmd/termux-compose ./platforms/android-termux/cmd/termux-dockerd
+          gofmt -w platforms/android-termux/compose platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd platforms/android-termux/images platforms/android-termux/state platforms/android-termux/dockerapi
+          go test ./platforms/android-termux/compose ./platforms/android-termux/runner ./platforms/android-termux/cmd/termux-compose ./platforms/android-termux/cmd/termux-dockerd ./platforms/android-termux/images ./platforms/android-termux/state ./platforms/android-termux/dockerapi
       - name: Commit applied source changes
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git push origin HEAD:claude-docker-layer-integration
+        run: git push origin HEAD:claude-docker-layer-integration
