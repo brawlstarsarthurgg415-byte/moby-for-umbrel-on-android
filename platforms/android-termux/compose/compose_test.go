@@ -126,3 +126,18 @@ func TestRenderMerge(t *testing.T) {
 		t.Errorf("version must be dropped and command replaced:\n%s", s)
 	}
 }
+
+func TestNamesAndLabels(t *testing.T) {
+	y := "services:\n  web:\n    image: x\n    container_name: app_web_1\n    hostname: web\n    labels:\n      - a=1\n      - b=2\n"
+	p, err := Parse([]byte(y), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := p.Services["web"]
+	if s.ContainerName != "app_web_1" || s.Hostname != "web" || s.Labels["b"] != "2" {
+		t.Fatalf("%+v", s)
+	}
+	if len(s.Unsupported) != 0 {
+		t.Fatalf("known keys must not be reported as unsupported: %v", s.Unsupported)
+	}
+}

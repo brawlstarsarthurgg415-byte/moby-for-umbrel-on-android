@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/moby/moby/v2/platforms/android-termux/oci"
+	"github.com/moby/moby/v2/platforms/android-termux/state"
 )
 
 // Full CLI flow on this machine with a locally built image (no network).
@@ -47,7 +48,7 @@ services:
     image: test/bb:1
     restart: on-failure
     volumes: ["d:/data"]
-    command: ["/bin/busybox","sh","-c","echo $FROM_IMAGE-$MINE > /data/out; while true; do sleep 1; done"]
+    command: ["/bin/busybox","sh","-c","cat /etc/hosts > /data/hosts; echo $FROM_IMAGE-$MINE > /data/out; while true; do sleep 1; done"]
     environment: {MINE: ok}
   vm:
     image: test/bb:1
@@ -94,6 +95,15 @@ services:
 		t.Fatalf("service did not write volume; output:\n%s", readOut())
 	}
 	time.Sleep(2500 * time.Millisecond) // let state.json refresh
+	if hb, _ := os.ReadFile(filepath.Join(data, "projects", "t", "volumes", "d", "hosts")); !strings.Contains(string(hb), "app") || !strings.Contains(string(hb), "t_app_1") {
+		t.Fatalf("service must see sibling names in /etc/hosts, got: %q", hb)
+	}
+	conts, _ := state.ReadAll(data)
+	if len(conts) != 1 || conts[0].Name != "t_app_1" || conts[0].Status != "running" ||
+		conts[0].Labels["com.docker.compose.project"] != "t" || conts[0].Labels["com.docker.compose.service"] != "app" ||
+		!strings.HasPrefix(conts[0].ImageID, "sha256:") {
+		t.Fatalf("containers.json: %+v", conts)
+	}
 	ps, _ := exec.Command(bin, args("ps")...).CombinedOutput()
 	if !strings.Contains(string(ps), "app") || !strings.Contains(string(ps), "running") {
 		t.Fatalf("ps: %s", ps)
@@ -105,4 +115,7 @@ services:
 		t.Fatalf("down: %v %s", err, out)
 	}
 	_ = up.Wait()
+	if left, _ := state.ReadAll(data); len(left) != 0 {
+		t.Fatalf("down must remove the containers, still listed: %+v", left)
+	}
 }
