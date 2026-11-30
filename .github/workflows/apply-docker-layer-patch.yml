@@ -23,6 +23,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Configure patch committer identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - name: Apply the reviewed mail patch
         run: git am --3way docker-layer.patch
       - name: Format and test affected Go packages
