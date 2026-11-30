@@ -73,48 +73,33 @@ func Command(o Options) ([]string, error) {
 	if o.QemuUser != "" {
 		args = append(args, "-q", o.QemuUser)
 	}
+	root, err := checkRoot(o.Rootfs)
+	if err != nil {
+		return nil, err
+	}
 	for _, d := range []string{"/dev", "/proc", "/sys"} {
+		if err := EnsureGuestDir(root, d); err != nil {
+			return nil, err
+		}
 		args = append(args, "-b", d)
 	}
 	for _, b := range o.Binds {
-		if !filepath.IsAbs(b.Guest) {
-			return nil, fmt.Errorf("runner: guest bind path must be absolute: %q", b.Guest)
+		guest, err := cleanGuest(b.Guest)
+		if err != nil {
+			return nil, err
 		}
-		guest := filepath.Clean(b.Guest)
-		if guest == "/" || guest == "/.." || strings.HasPrefix(guest, "/../") {
-			return nil, fmt.Errorf("runner: unsafe guest bind path %q", b.Guest)
-		}
-		// PRoot requires the destination directory to exist inside the rootfs.
-		root, err := filepath.Abs(o.Rootfs)
-		if err != nil { return nil, err }
-		if st, err := os.Lstat(root); err == nil {
-			if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-				return nil, fmt.Errorf("runner: rootfs must be a real directory: %q", root)
+		if fi, err := os.Stat(b.Host); err == nil && !fi.IsDir() { // single-file bind (config, /etc/hosts)
+			if err := EnsureGuestFile(root, guest); err != nil {
+				return nil, err
 			}
-		} else if os.IsNotExist(err) {
-			if err := os.MkdirAll(root, 0o755); err != nil { return nil, err }
-		} else { return nil, err }
-		target := filepath.Join(root, strings.TrimPrefix(guest, string(filepath.Separator)))
-		rel, err := filepath.Rel(root, target)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return nil, fmt.Errorf("runner: guest bind escapes rootfs: %q", b.Guest)
-		}
-		cur := root
-		for _, part := range strings.Split(rel, string(filepath.Separator)) {
-			if part == "" || part == "." { continue }
-			cur = filepath.Join(cur, part)
-			st, statErr := os.Lstat(cur)
-			if statErr == nil {
-				if st.Mode()&os.ModeSymlink != 0 { return nil, fmt.Errorf("runner: guest bind path crosses symlink: %q", cur) }
-				if !st.IsDir() { return nil, fmt.Errorf("runner: guest bind destination is not a directory: %q", cur) }
-				continue
+		} else {
+			if err := os.MkdirAll(b.Host, 0o755); err != nil {
+				return nil, err
 			}
-			if !os.IsNotExist(statErr) { return nil, statErr }
-			if err := os.Mkdir(cur, 0o755); err != nil && !os.IsExist(err) { return nil, err }
+			if err := EnsureGuestDir(root, guest); err != nil {
+				return nil, err
+			}
 		}
-		if err := os.MkdirAll(b.Host, 0o755); err != nil { return nil, err }
-		// The guest path is validated and created above, so use a regular bind.
-		// The ! suffix is only needed to prevent symlink dereferencing; symlinks are rejected here.
 		args = append(args, "-b", b.Host+":"+guest)
 	}
 	wd := o.WorkingDir
@@ -142,4 +127,85 @@ func Detect(proot string) (Features, error) {
 		KillOnExit:   strings.Contains(h, "--kill-on-exit"),
 		Link2Symlink: strings.Contains(h, "--link2symlink"),
 	}, nil
+}
+
+// EnsureGuestDir creates a directory mount point inside rootfs. Some PRoot
+// builds refuse to bind onto a path the image does not contain. It never
+// follows a symlink (an image could point one outside the rootfs): at the
+// first symlink it stops and leaves the rest to PRoot.
+func EnsureGuestDir(rootfs, guest string) error { return ensureGuest(rootfs, guest, false) }
+
+// EnsureGuestFile does the same for a single-file mount point (empty file).
+func EnsureGuestFile(rootfs, guest string) error { return ensureGuest(rootfs, guest, true) }
+
+func ensureGuest(rootfs, guest string, file bool) error {
+	parts := strings.Split(strings.Trim(filepath.Clean("/"+guest), "/"), "/")
+	cur := rootfs
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		last := i == len(parts)-1
+		fi, err := os.Lstat(cur)
+		switch {
+		case err == nil && fi.Mode()&os.ModeSymlink != 0:
+			return nil
+		case err == nil && last && file:
+			if fi.IsDir() {
+				return fmt.Errorf("runner: mount point %s is a directory, expected a file", guest)
+			}
+			return nil
+		case err == nil && !fi.IsDir():
+			return fmt.Errorf("runner: mount point %s exists and is not a directory", guest)
+		case err == nil:
+		case os.IsNotExist(err):
+			if last && file {
+				f, err := os.OpenFile(cur, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644) // O_EXCL: never follow a raced symlink
+				if err != nil {
+					return err
+				}
+				return f.Close()
+			}
+			if err := os.Mkdir(cur, 0o755); err != nil {
+				return err
+			}
+		default:
+			return err
+		}
+	}
+	return nil
+}
+
+// checkRoot makes sure the rootfs is a real directory (never a symlink), creating it if absent.
+func checkRoot(rootfs string) (string, error) {
+	root, err := filepath.Abs(rootfs)
+	if err != nil {
+		return "", err
+	}
+	st, err := os.Lstat(root)
+	switch {
+	case err == nil && (st.Mode()&os.ModeSymlink != 0 || !st.IsDir()):
+		return "", fmt.Errorf("runner: rootfs must be a real directory: %q", root)
+	case err == nil:
+	case os.IsNotExist(err):
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			return "", err
+		}
+	default:
+		return "", err
+	}
+	return root, nil
+}
+
+// cleanGuest validates a bind destination: absolute, not "/", no escape.
+func cleanGuest(g string) (string, error) {
+	if !filepath.IsAbs(g) {
+		return "", fmt.Errorf("runner: guest bind path must be absolute: %q", g)
+	}
+	c := filepath.Clean(g)
+	if c == "/" || strings.HasPrefix(c, "/../") {
+		return "", fmt.Errorf("runner: unsafe guest bind path %q", g)
+	}
+	return c, nil
 }

@@ -13,25 +13,28 @@ import (
 )
 
 type Service struct {
-	Name        string
-	Image       string
-	Command     []string
-	Entrypoint  []string
-	Environment map[string]string
-	Ports       []string
-	Volumes     []string
-	DependsOn   []string
-	Restart     string
-	User        string
-	WorkingDir  string
-	Privileged  bool
-	CapAdd      []string
-	NetworkMode string
-	Devices     []string
-	Build       bool
-	ConfigOnly  bool // no image/build: never started (e.g. Umbrel app_proxy)
-	Platform    string
-	Unsupported []string // keys seen but not implemented
+	Name          string
+	Image         string
+	Command       []string
+	Entrypoint    []string
+	Environment   map[string]string
+	Ports         []string
+	Volumes       []string
+	DependsOn     []string
+	Restart       string
+	User          string
+	WorkingDir    string
+	Privileged    bool
+	CapAdd        []string
+	NetworkMode   string
+	Devices       []string
+	Build         bool
+	ConfigOnly    bool // no image/build: never started (e.g. Umbrel app_proxy)
+	Platform      string
+	ContainerName string
+	Hostname      string
+	Labels        map[string]string
+	Unsupported   []string // keys seen but not implemented
 }
 
 type Project struct {
@@ -178,6 +181,12 @@ func parseService(name string, n *yaml.Node, env map[string]string) (*Service, e
 			s.Build = true
 		case "platform":
 			s.Platform = v.Value
+		case "container_name":
+			s.ContainerName = Interpolate(v.Value, env)
+		case "hostname":
+			s.Hostname = Interpolate(v.Value, env)
+		case "labels":
+			s.Labels = envMap(v, env)
 		}
 		if !known[k] {
 			s.Unsupported = append(s.Unsupported, k)
