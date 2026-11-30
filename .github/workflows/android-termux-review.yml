@@ -1,0 +1,36 @@
+name: Android Termux engine tests
+
+on:
+  push:
+    branches: [claude-patches-review-2026-11-29]
+    paths:
+      - 'platforms/android-termux/**'
+      - '.github/workflows/android-termux-review.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: platforms/android-termux/go.mod
+          cache-dependency-path: platforms/android-termux/go.sum
+      - name: Go tests
+        working-directory: platforms/android-termux
+        env:
+          GOWORK: 'off'
+        run: go test ./...
+      - name: Build Android engine for ARM64
+        working-directory: platforms/android-termux
+        env:
+          GOWORK: 'off'
+          CGO_ENABLED: '0'
+          GOOS: android
+          GOARCH: arm64
+        run: go build -trimpath -o /tmp/termux-engine ./cmd/termux-engine
