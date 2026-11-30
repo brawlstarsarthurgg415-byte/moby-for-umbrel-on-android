@@ -1,0 +1,36 @@
+name: Apply Docker layer patch
+
+on:
+  push:
+    branches: [claude-docker-layer-integration]
+    paths:
+      - 'docker-layer.patch'
+      - '.github/workflows/apply-docker-layer-patch.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apply-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: claude-docker-layer-integration
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Apply the reviewed mail patch
+        run: git am --3way docker-layer.patch
+      - name: Format and test affected Go packages
+        run: |
+          gofmt -w platforms/android-termux/compose platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd
+          go test ./platforms/android-termux/compose ./platforms/android-termux/runner ./platforms/android-termux/cmd/termux-compose ./platforms/android-termux/cmd/termux-dockerd
+      - name: Commit applied source changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git push origin HEAD:claude-docker-layer-integration
