@@ -32,4 +32,20 @@ func TestVMPathsStayUnderRoot(t *testing.T) {
 	rel,err:=filepath.Rel(m.root(),definition)
 	if err!=nil||rel==".." { t.Fatalf("path escaped: %q %v",rel,err) }
 	if _,err:=os.Stat(filepath.Dir(definition));!os.IsNotExist(err) { t.Fatalf("unexpected VM dir: %v",err) }
+	status,err:=m.Status("valid-vm");if err==nil { t.Fatalf("missing definition should fail: %+v",status) }
+}
+
+func TestStatusIncludesConsoleSockets(t *testing.T) {
+	m:=Manager{Root:t.TempDir()}
+	if err:=m.Create(Config{Name:"console-vm",MemoryMB:1024,CPUs:1},"1G");err==nil { t.Fatal("Create unexpectedly succeeded without qemu-img") }
+	_,dir,_,err:=m.paths("console-vm");if err!=nil { t.Fatal(err) }
+	s:=Status{DisplaySocket:filepath.Join(dir,"display.sock"),MonitorSocket:filepath.Join(dir,"qmp.sock")}
+	if filepath.Base(s.DisplaySocket)!="display.sock"||filepath.Base(s.MonitorSocket)!="qmp.sock" { t.Fatal("unexpected console socket paths") }
+}
+
+func TestQMPRejectsUnknownVM(t *testing.T) {
+	m:=Manager{Root:t.TempDir()}
+	if err:=m.Pause("missing");err==nil { t.Fatal("pause of missing VM should fail") }
+	if err:=m.Resume("missing");err==nil { t.Fatal("resume of missing VM should fail") }
+	if err:=m.Reset("missing");err==nil { t.Fatal("reset of missing VM should fail") }
 }
