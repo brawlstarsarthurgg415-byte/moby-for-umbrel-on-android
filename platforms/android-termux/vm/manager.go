@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"net"
+	"bufio"
+	"encoding/json"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -29,6 +32,8 @@ type Status struct {
 	Running bool `json:"running"`
 	PID int `json:"pid,omitempty"`
 	Log string `json:"log"`
+	DisplaySocket string `json:"display_socket"`
+	MonitorSocket string `json:"monitor_socket"`
 }
 
 type Manager struct {
@@ -105,7 +110,11 @@ func (m Manager) Start(name string) error {
 	if pidBytes,e:=os.ReadFile(pidFile);e==nil { if pid,nerr:=strconv.Atoi(strings.TrimSpace(string(pidBytes)));nerr==nil&&processAlive(pid,m.qemu()){return fmt.Errorf("VM %q is already running (PID %d)",name,pid)} }
 	bin,err:=exec.LookPath(m.qemu());if err!=nil{return fmt.Errorf("%s is unavailable; install a QEMU system-emulator package in Termux: %w",m.qemu(),err)}
 	if fi,e:=os.Stat(c.Disk);e!=nil||fi.IsDir(){return errors.New("VM disk image is missing")}
-	args:=[]string{"-machine","virt","-cpu","max","-accel","tcg","-m",strconv.Itoa(c.MemoryMB),"-smp",strconv.Itoa(c.CPUs),"-drive","file="+c.Disk+",if=virtio,format=qcow2","-netdev","user,id=net0","-device","virtio-net-device,netdev=net0","-display","none","-serial","file:"+filepath.Join(dir,"console.log"),"-monitor","unix:"+filepath.Join(dir,"monitor.sock")+",server=on,wait=off"}
+	displaySocket:=filepath.Join(dir,"display.sock")
+	monitorSocket:=filepath.Join(dir,"monitor.sock")
+	qmpSocket:=filepath.Join(dir,"qmp.sock")
+	_ = os.Remove(displaySocket); _ = os.Remove(monitorSocket); _ = os.Remove(qmpSocket)
+	args:=[]string{"-machine","virt","-cpu","max","-accel","tcg","-m",strconv.Itoa(c.MemoryMB),"-smp",strconv.Itoa(c.CPUs),"-drive","file="+c.Disk+",if=virtio,format=qcow2","-netdev","user,id=net0","-device","virtio-net-device,netdev=net0","-display","none","-vnc","unix:"+displaySocket,"-serial","file:"+filepath.Join(dir,"console.log"),"-monitor","unix:"+monitorSocket+",server=on,wait=off","-qmp","unix:"+qmpSocket+",server=on,wait=off"}
 	if c.ISO!="" { args=append(args,"-cdrom",c.ISO,"-boot","order=d") }
 	logFile,err:=os.OpenFile(filepath.Join(dir,"qemu.log"),os.O_CREATE|os.O_APPEND|os.O_WRONLY,0600);if err!=nil{return err}
 	cmd:=exec.Command(bin,args...)
@@ -136,7 +145,7 @@ func (m Manager) Stop(name string) error {
 
 func (m Manager) Status(name string)(Status,error){
 	c,dir,pidFile,err:=m.read(name);if err!=nil{return Status{},err}
-	s:=Status{Config:c,Log:filepath.Join(dir,"qemu.log")}
+	s:=Status{Config:c,Log:filepath.Join(dir,"qemu.log"),DisplaySocket:filepath.Join(dir,"display.sock"),MonitorSocket:filepath.Join(dir,"qmp.sock")}
 	if b,e:=os.ReadFile(pidFile);e==nil{if pid,nerr:=strconv.Atoi(strings.TrimSpace(string(b)));nerr==nil&&processAlive(pid,m.qemu()){s.Running=true;s.PID=pid}else{_ = os.Remove(pidFile)}}
 	return s,nil
 }
@@ -147,3 +156,29 @@ func (m Manager) List()([]Status,error){
 	for _,e:=range entries{if !e.IsDir(){continue};s,err:=m.Status(e.Name());if err!=nil{continue};out=append(out,s)}
 	return out,nil
 }
+
+
+// qmp sends one QMP command to a running VM and checks the response.
+func (m Manager) qmp(name, command string) error {
+	_,dir,pidFile,err:=m.paths(name);if err!=nil{return err}
+	b,err:=os.ReadFile(pidFile);if err!=nil{return fmt.Errorf("VM %q is not running",name)}
+	pid,err:=strconv.Atoi(strings.TrimSpace(string(b)));if err!=nil||!processAlive(pid,m.qemu()){return fmt.Errorf("VM %q is not running",name)}
+	conn,err:=net.DialTimeout("unix",filepath.Join(dir,"qmp.sock"),2*time.Second);if err!=nil{return fmt.Errorf("connect QMP: %w",err)}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3*time.Second))
+	reader:=bufio.NewReader(conn)
+	if _,err=reader.ReadString('\n');err!=nil{return fmt.Errorf("read QMP greeting: %w",err)}
+	enc:=json.NewEncoder(conn)
+	if err=enc.Encode(map[string]any{"execute":"qmp_capabilities"});err!=nil{return err}
+	if _,err=reader.ReadString('\n');err!=nil{return fmt.Errorf("enable QMP: %w",err)}
+	if err=enc.Encode(map[string]string{"execute":command});err!=nil{return err}
+	line,err:=reader.ReadString('\n');if err!=nil{return fmt.Errorf("read QMP response: %w",err)}
+	var response map[string]any
+	if err=json.Unmarshal([]byte(line),&response);err!=nil{return err}
+	if qerr,ok:=response["error"];ok{return fmt.Errorf("QMP %s failed: %v",command,qerr)}
+	return nil
+}
+
+func (m Manager) Pause(name string) error { return m.qmp(name,"stop") }
+func (m Manager) Resume(name string) error { return m.qmp(name,"cont") }
+func (m Manager) Reset(name string) error { return m.qmp(name,"system_reset") }
