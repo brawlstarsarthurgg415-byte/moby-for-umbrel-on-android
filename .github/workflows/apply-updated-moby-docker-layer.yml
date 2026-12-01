@@ -26,6 +26,10 @@ jobs:
           cache: true
       - name: Install test dependencies
         run: sudo apt-get update && sudo apt-get install -y proot busybox-static
+      - name: Configure patch author
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - name: Apply ONLY the updated patch
         run: |
           test -s moby-docker-layer.patch
