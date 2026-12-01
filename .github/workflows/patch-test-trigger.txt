@@ -1,1 +1,1 @@
-Apply only the updated Docker layer patch, validate it, and compile the QEMU VM CLI.
+Run clean patch application, test the nested VM module and compile the Android ARM64 tools.
