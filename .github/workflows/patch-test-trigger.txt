@@ -1,1 +1,1 @@
-Clean base retry: cherry-pick only VM manager files, apply updated Docker layer patch, run tests and build.
+Retry publishing the already-tested updated Docker layer and Termux VM manager with workflow permission.
