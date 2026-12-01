@@ -32,12 +32,14 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - name: Restore patch target before applying
-        run: git show origin/android-termux:platforms/android-termux/scripts/install.sh > platforms/android-termux/scripts/install.sh
+        run: git checkout origin/android-termux -- platforms/android-termux/scripts/install.sh
       - name: Apply ONLY the updated patch
         run: |
           test -s moby-docker-layer.patch
           git am --3way --keep-cr moby-docker-layer.patch
           sed -i 's/termux-compose termux-dockerd termux-engine compat-probe/termux-compose termux-dockerd termux-engine compat-probe termux-vm/' platforms/android-termux/scripts/install.sh
+          git add platforms/android-termux/scripts/install.sh
+          git commit -m 'feat(android): install termux-vm manager'
       - name: Format, vet and test
         env:
           PROOT_NO_SECCOMP: '1'
