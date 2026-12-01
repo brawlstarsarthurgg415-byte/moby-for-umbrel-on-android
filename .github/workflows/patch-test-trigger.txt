@@ -1,1 +1,1 @@
-Validate the QEMU VM VNC display socket, QMP pause/resume/reset controls, Go tests and Android ARM64 binary.
+Run QEMU VNC/QMP validation and publish to fresh isolated VM branch.
