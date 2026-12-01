@@ -1,1 +1,1 @@
-Final clean run: apply only moby-docker-layer.patch, run both test suites and build the QEMU VM manager.
+Retry with git index and worktree restored before patch application; include VM manager tests and Android build.
