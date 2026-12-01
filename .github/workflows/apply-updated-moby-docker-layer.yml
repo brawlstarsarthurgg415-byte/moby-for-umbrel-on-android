@@ -1,6 +1,7 @@
 name: Apply updated Moby Docker layer patch (isolated test)
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - test/apply-updated-moby-docker-layer-20261201
