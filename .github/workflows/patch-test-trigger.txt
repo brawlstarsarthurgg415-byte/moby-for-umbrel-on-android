@@ -1,1 +1,1 @@
-Retry updated Moby Docker layer validation on Ubuntu 24.04.
+Retry updated Moby Docker layer patch and build initial Termux QEMU VM manager.
