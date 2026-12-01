@@ -50,9 +50,6 @@ services:
     volumes: ["d:/data"]
     command: ["/bin/busybox","sh","-c","cat /etc/hosts > /data/hosts; echo $FROM_IMAGE-$MINE > /data/out; while true; do sleep 1; done"]
     environment: {MINE: ok}
-  vm:
-    image: test/bb:1
-    privileged: true
 `), 0o644)
 
 	bin := filepath.Join(tmp, "tc")
@@ -62,8 +59,18 @@ services:
 	args := func(c string) []string {
 		return []string{c, "-f", yml, "-p", "t", "--data", data}
 	}
+	// a privileged service cannot run: the whole startup is cancelled (fail closed), nothing half-starts
+	bad := filepath.Join(tmp, "bad.yml")
+	_ = os.WriteFile(bad, []byte("services:\n  ok:\n    image: test/bb:1\n    command: [\"/bin/busybox\",\"sleep\",\"30\"]\n  vm:\n    image: test/bb:1\n    privileged: true\n"), 0o644)
+	cancelled, cerr := exec.Command(bin, "up", "-f", bad, "-p", "bad", "--data", data).CombinedOutput()
+	if cerr == nil || !strings.Contains(string(cancelled), "startup cancelled") || !strings.Contains(string(cancelled), "BLOCK vm") {
+		t.Fatalf("unsupported service must cancel the whole startup: %v\n%s", cerr, cancelled)
+	}
+	if left, _ := state.ReadAll(data); len(left) != 0 {
+		t.Fatalf("nothing may be registered when startup is cancelled: %+v", left)
+	}
 	out, _ := exec.Command(bin, args("check")...).CombinedOutput()
-	if !strings.Contains(string(out), "CONFIG-ONLY") || !strings.Contains(string(out), "EMULATE") {
+	if !strings.Contains(string(out), "CONFIG-ONLY") {
 		t.Fatalf("check output: %s", out)
 	}
 	// docker-style invocation: global flags BEFORE the subcommand
@@ -107,9 +114,6 @@ services:
 	ps, _ := exec.Command(bin, args("ps")...).CombinedOutput()
 	if !strings.Contains(string(ps), "app") || !strings.Contains(string(ps), "running") {
 		t.Fatalf("ps: %s", ps)
-	}
-	if !strings.Contains(readOut(), "SKIP  vm") {
-		t.Fatalf("privileged service must be skipped, got:\n%s", readOut())
 	}
 	if out, err := exec.Command(bin, args("down")...).CombinedOutput(); err != nil {
 		t.Fatalf("down: %v %s", err, out)
