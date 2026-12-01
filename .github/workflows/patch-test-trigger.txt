@@ -1,1 +1,1 @@
-Retry patch application, Go tests and Android ARM64 build including termux-vm.
+Apply only the updated Docker layer patch, validate it, and compile the QEMU VM CLI.
