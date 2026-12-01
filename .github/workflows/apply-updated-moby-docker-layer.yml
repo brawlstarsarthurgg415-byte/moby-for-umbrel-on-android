@@ -31,8 +31,11 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-      - name: Restore patch target before applying
-        run: git checkout origin/android-termux -- platforms/android-termux/scripts/install.sh
+      - name: Prepare a clean patch base and add VM manager
+        run: |
+          git fetch origin android-termux
+          git reset --hard origin/android-termux
+          git cherry-pick 4f38fa18062df4165a37a90828dec62cd020bde5 b78b076ea4886a7e3430c3acfadbee7a12b23ee7 739210e7e878a55ef093dd67ac78a00a31c50bca
       - name: Apply ONLY the updated patch
         run: |
           test -s moby-docker-layer.patch
@@ -59,4 +62,4 @@ jobs:
             (cd platforms/android-termux && go build -trimpath -ldflags="-s -w" -o "/tmp/termux-tools/$c" "./cmd/$c")
           done
       - name: Push tested patch commits to isolated branch
-        run: git push origin HEAD:test/apply-updated-moby-docker-layer-20261201
+        run: git push origin HEAD:test/moby-docker-layer-applied-20261201
