@@ -203,8 +203,13 @@ func cleanGuest(g string) (string, error) {
 	if !filepath.IsAbs(g) {
 		return "", fmt.Errorf("runner: guest bind path must be absolute: %q", g)
 	}
+	for _, part := range strings.Split(g, "/") {
+		if part == ".." {
+			return "", fmt.Errorf("runner: unsafe guest bind path %q", g)
+		}
+	}
 	c := filepath.Clean(g)
-	if c == "/" || strings.HasPrefix(c, "/../") {
+	if c == "/" {
 		return "", fmt.Errorf("runner: unsafe guest bind path %q", g)
 	}
 	return c, nil

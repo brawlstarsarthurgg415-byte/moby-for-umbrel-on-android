@@ -50,6 +50,7 @@ var known = map[string]bool{
 	"ports": true, "volumes": true, "depends_on": true, "restart": true,
 	"user": true, "working_dir": true, "privileged": true, "cap_add": true,
 	"network_mode": true, "devices": true, "build": true, "platform": true,
+	"container_name": true, "hostname": true, "labels": true,
 }
 
 var varRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}|\$\$`)
