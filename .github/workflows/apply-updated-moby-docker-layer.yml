@@ -39,8 +39,8 @@ jobs:
         env:
           PROOT_NO_SECCOMP: '1'
         run: |
-          gofmt -w platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd platforms/android-termux/images platforms/android-termux/state platforms/android-termux/dockerapi
-          test -z "$(gofmt -l platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd platforms/android-termux/images platforms/android-termux/state platforms/android-termux/dockerapi)"
+          gofmt -w platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd platforms/android-termux/images platforms/android-termux/state platforms/android-termux/dockerapi platforms/android-termux/vm platforms/android-termux/cmd/termux-vm
+          test -z "$(gofmt -l platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd platforms/android-termux/images platforms/android-termux/state platforms/android-termux/dockerapi platforms/android-termux/vm platforms/android-termux/cmd/termux-vm)"
           sh platforms/android-termux/scripts/run-tests.sh
       - name: Build Android ARM64 tools
         env:
@@ -49,7 +49,7 @@ jobs:
           GOOS: android
         run: |
           mkdir -p /tmp/termux-tools
-          for c in termux-compose termux-dockerd oci-pull termux-engine compat-probe; do
+          for c in termux-compose termux-dockerd oci-pull termux-engine compat-probe termux-vm; do
             go build -trimpath -ldflags="-s -w" -o "/tmp/termux-tools/$c" "./platforms/android-termux/cmd/$c"
           done
       - name: Push tested patch commits to isolated branch
