@@ -1,0 +1,48 @@
+name: Apply updated Moby Docker layer patch (isolated test)
+
+on:
+  push:
+    branches:
+      - test/apply-updated-moby-docker-layer-20261201
+    paths:
+      - .github/workflows/apply-updated-moby-docker-layer.yml
+
+permissions:
+  contents: write
+
+jobs:
+  apply-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: test/apply-updated-moby-docker-layer-20261201
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install test dependencies
+        run: sudo apt-get update && sudo apt-get install -y proot busybox-static
+      - name: Apply ONLY the updated patch
+        run: |
+          test -s moby-docker-layer.patch
+          git am --3way --keep-cr moby-docker-layer.patch
+      - name: Format, vet and test
+        run: |
+          gofmt -w platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd platforms/android-termux/images platforms/android-termux/state platforms/android-termux/dockerapi
+          test -z "$(gofmt -l platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd platforms/android-termux/images platforms/android-termux/state platforms/android-termux/dockerapi)"
+          sh platforms/android-termux/scripts/run-tests.sh
+      - name: Build Android ARM64 tools
+        env:
+          CGO_ENABLED: '0'
+          GOARCH: arm64
+          GOOS: android
+        run: |
+          mkdir -p /tmp/termux-tools
+          for c in termux-compose termux-dockerd oci-pull termux-engine compat-probe; do
+            go build -trimpath -ldflags="-s -w" -o "/tmp/termux-tools/$c" "./platforms/android-termux/cmd/$c"
+          done
+      - name: Push tested patch commits to isolated branch
+        run: git push origin HEAD:test/apply-updated-moby-docker-layer-20261201
