@@ -1,1 +1,1 @@
-Retry publishing the already-tested updated Docker layer and Termux VM manager with workflow permission.
+Publish validated Docker layer and VM manager, without changing protected workflow files.
