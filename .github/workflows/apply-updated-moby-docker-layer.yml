@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   apply-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -36,6 +36,8 @@ jobs:
           test -s moby-docker-layer.patch
           git am --3way --keep-cr moby-docker-layer.patch
       - name: Format, vet and test
+        env:
+          PROOT_NO_SECCOMP: '1'
         run: |
           gofmt -w platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd platforms/android-termux/images platforms/android-termux/state platforms/android-termux/dockerapi
           test -z "$(gofmt -l platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd platforms/android-termux/images platforms/android-termux/state platforms/android-termux/dockerapi)"
