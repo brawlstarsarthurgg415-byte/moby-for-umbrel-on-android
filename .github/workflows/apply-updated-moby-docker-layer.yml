@@ -35,7 +35,7 @@ jobs:
         run: |
           git fetch origin android-termux
           git reset --hard origin/android-termux
-          git cherry-pick 4f38fa18062df4165a37a90828dec62cd020bde5 b78b076ea4886a7e3430c3acfadbee7a12b23ee7 739210e7e878a55ef093dd67ac78a00a31c50bca
+          git cherry-pick 4f38fa18062df4165a37a90828dec62cd020bde5 b78b076ea4886a7e3430c3acfadbee7a12b23ee7 739210e7e878a55ef093dd67ac78a00a31c50bca 6bb9f6d081282214810864b33d65247c35cb9672 077419de7d5a89ec1d06713d1f831017f6e4fa5a 89d9b4613527ee978a6df5c4d53f0a767131428b
       - name: Apply ONLY the updated patch
         run: |
           test -s moby-docker-layer.patch
