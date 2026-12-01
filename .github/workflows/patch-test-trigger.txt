@@ -1,1 +1,1 @@
-Run clean patch application, test the nested VM module and compile the Android ARM64 tools.
+Final clean run: apply only moby-docker-layer.patch, run both test suites and build the QEMU VM manager.
