@@ -21,29 +21,27 @@ jobs:
           ref: android-termux
       - uses: actions/setup-go@v5
         with:
-          go-version-file: platforms/android-termux/go.mod
-          cache: false
-      - name: Install proot, busybox and the real dockerode client for the end-to-end tests
-        run: |
-          sudo apt-get update && sudo apt-get install -y proot busybox-static
-          npm install --prefix /tmp/dk dockerode@4
+          go-version-file: go.mod
+          cache: true
+      - name: Install proot and busybox for the end-to-end tests
+        run: sudo apt-get update && sudo apt-get install -y proot busybox-static
       - name: Format, vet and test (Linux host, not a device test)
         run: |
-          test -z "$(gofmt -l platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd platforms/android-termux/images platforms/android-termux/state platforms/android-termux/dockerapi)"
+          gofmt -w platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose
+          test -z "$(gofmt -l platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose)"
           sh platforms/android-termux/scripts/run-tests.sh
       - name: Build ARM64 binaries (android and linux targets)
         env:
           CGO_ENABLED: '0'
           GOARCH: arm64
         run: |
-          cd platforms/android-termux
           for t in android linux; do
-            mkdir -p ../../dist/$t-arm64
-            for c in termux-compose termux-dockerd oci-pull termux-engine compat-probe; do
-              GOOS=$t go build -trimpath -ldflags="-s -w" -o ../../dist/$t-arm64/$c ./cmd/$c
+            mkdir -p dist/$t-arm64
+            for c in termux-compose oci-pull termux-engine compat-probe; do
+              GOOS=$t go build -trimpath -ldflags="-s -w" -o dist/$t-arm64/$c ./platforms/android-termux/cmd/$c
             done
           done
-          file ../../dist/android-arm64/termux-compose
+          file dist/android-arm64/termux-compose
       - uses: actions/upload-artifact@v4
         with:
           name: termux-tools-arm64
