@@ -1,1 +1,1 @@
-Publish validated Docker layer and VM manager, without changing protected workflow files.
+Publish tested Docker compatibility patch and VM CLI to fresh isolated branch.
