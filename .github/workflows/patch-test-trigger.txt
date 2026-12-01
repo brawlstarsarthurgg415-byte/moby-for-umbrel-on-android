@@ -1,1 +1,1 @@
-Trigger the isolated updated Moby Docker layer patch validation workflow.
+Retry updated Moby Docker layer validation on Ubuntu 24.04.
