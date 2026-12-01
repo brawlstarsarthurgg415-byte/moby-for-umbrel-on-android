@@ -1,1 +1,1 @@
-Retry updated Moby Docker layer patch and build initial Termux QEMU VM manager.
+Retry patch application, Go tests and Android ARM64 build including termux-vm.
