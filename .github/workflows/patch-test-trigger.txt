@@ -1,1 +1,1 @@
-Retry with git index and worktree restored before patch application; include VM manager tests and Android build.
+Clean base retry: cherry-pick only VM manager files, apply updated Docker layer patch, run tests and build.
