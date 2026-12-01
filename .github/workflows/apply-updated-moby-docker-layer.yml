@@ -50,7 +50,7 @@ jobs:
         run: |
           mkdir -p /tmp/termux-tools
           for c in termux-compose termux-dockerd oci-pull termux-engine compat-probe termux-vm; do
-            go build -trimpath -ldflags="-s -w" -o "/tmp/termux-tools/$c" "./platforms/android-termux/cmd/$c"
+            (cd platforms/android-termux && go build -trimpath -ldflags="-s -w" -o "/tmp/termux-tools/$c" "./cmd/$c")
           done
       - name: Push tested patch commits to isolated branch
         run: git push origin HEAD:test/apply-updated-moby-docker-layer-20261201
