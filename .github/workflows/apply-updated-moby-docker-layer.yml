@@ -32,14 +32,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - name: Restore patch target before applying
-        run: git checkout origin/android-termux -- platforms/android-termux/scripts/install.sh
-      - name: Restore patch target before applying
         run: git show origin/android-termux:platforms/android-termux/scripts/install.sh > platforms/android-termux/scripts/install.sh
       - name: Apply ONLY the updated patch
         run: |
           test -s moby-docker-layer.patch
           git am --3way --keep-cr moby-docker-layer.patch
-          sed -i 's/termux-compose termux-dockerd termux-engine compat-probe/termux-compose termux-dockerd termux-engine compat-probe termux-vm/' platforms/android-termux/scripts/install.sh
           sed -i 's/termux-compose termux-dockerd termux-engine compat-probe/termux-compose termux-dockerd termux-engine compat-probe termux-vm/' platforms/android-termux/scripts/install.sh
       - name: Format, vet and test
         env:
@@ -48,7 +45,6 @@ jobs:
           gofmt -w platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd platforms/android-termux/images platforms/android-termux/state platforms/android-termux/dockerapi platforms/android-termux/vm platforms/android-termux/cmd/termux-vm
           test -z "$(gofmt -l platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose platforms/android-termux/cmd/termux-dockerd platforms/android-termux/images platforms/android-termux/state platforms/android-termux/dockerapi platforms/android-termux/vm platforms/android-termux/cmd/termux-vm)"
           sh platforms/android-termux/scripts/run-tests.sh
-          (cd platforms/android-termux && GOFLAGS=-mod=vendor go vet ./... && GOFLAGS=-mod=vendor go test -count=1 ./...)
           (cd platforms/android-termux && GOFLAGS=-mod=vendor go vet ./... && GOFLAGS=-mod=vendor go test -count=1 ./...)
       - name: Build Android ARM64 tools
         env:
