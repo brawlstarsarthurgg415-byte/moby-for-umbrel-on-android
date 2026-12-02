@@ -78,6 +78,83 @@ func strList(n *yaml.Node, env map[string]string) []string {
 	return out
 }
 
+func portList(n *yaml.Node, env map[string]string) []string {
+	var out []string
+	switch n.Kind {
+	case yaml.ScalarNode:
+		return strings.Fields(Interpolate(n.Value, env))
+	case yaml.SequenceNode:
+		for _, item := range n.Content {
+			if item.Kind == yaml.ScalarNode {
+				out = append(out, Interpolate(item.Value, env))
+				continue
+			}
+			if item.Kind != yaml.MappingNode { continue }
+			values := map[string]string{}
+			for i := 0; i+1 < len(item.Content); i += 2 {
+				values[item.Content[i].Value] = Interpolate(item.Content[i+1].Value, env)
+			}
+			target, published := values["target"], values["published"]
+			if target == "" || published == "" {
+				out = append(out, "dynamic:"+target)
+				continue
+			}
+			hostIP := values["host_ip"]
+			protocol := values["protocol"]
+			if protocol == "" { protocol = "tcp" }
+			out = append(out, hostIP+":"+published+":"+target+"/"+protocol)
+		}
+	}
+	return out
+}
+
+func volumeList(n *yaml.Node, env map[string]string) ([]string, bool) {
+	var out []string
+	longForm := false
+	switch n.Kind {
+	case yaml.ScalarNode:
+		return strings.Fields(Interpolate(n.Value, env)), false
+	case yaml.SequenceNode:
+		for _, item := range n.Content {
+			if item.Kind == yaml.ScalarNode {
+				out = append(out, Interpolate(item.Value, env))
+				continue
+			}
+			if item.Kind != yaml.MappingNode { continue }
+			longForm = true
+			values := map[string]string{}
+			for i := 0; i+1 < len(item.Content); i += 2 {
+				values[item.Content[i].Value] = Interpolate(item.Content[i+1].Value, env)
+			}
+			source, target := values["source"], values["target"]
+			if source != "" && target != "" {
+				mode := ""
+				if values["read_only"] == "true" { mode = ":ro" }
+				out = append(out, source+":"+target+mode)
+			}
+		}
+	}
+	return out, longForm
+}
+
+func deviceList(n *yaml.Node, env map[string]string) []string {
+	if n.Kind != yaml.SequenceNode { return strList(n, env) }
+	var out []string
+	for _, item := range n.Content {
+		if item.Kind == yaml.ScalarNode {
+			out = append(out, Interpolate(item.Value, env))
+		} else if item.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(item.Content); i += 2 {
+				if item.Content[i].Value == "path_on_host" {
+					out = append(out, Interpolate(item.Content[i+1].Value, env))
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
 func envMap(n *yaml.Node, env map[string]string) map[string]string {
 	out := map[string]string{}
 	switch n.Kind {
@@ -148,9 +225,11 @@ func parseService(name string, n *yaml.Node, env map[string]string) (*Service, e
 		case "environment":
 			s.Environment = envMap(v, env)
 		case "ports":
-			s.Ports = strList(v, env)
+			s.Ports = portList(v, env)
 		case "volumes":
-			s.Volumes = strList(v, env)
+			var longForm bool
+			s.Volumes, longForm = volumeList(v, env)
+			if longForm { s.Unsupported = append(s.Unsupported, "long-form volumes") }
 		case "depends_on":
 			if v.Kind == yaml.MappingNode {
 				for j := 0; j+1 < len(v.Content); j += 2 {
@@ -173,7 +252,7 @@ func parseService(name string, n *yaml.Node, env map[string]string) (*Service, e
 		case "network_mode":
 			s.NetworkMode = v.Value
 		case "devices":
-			s.Devices = strList(v, env)
+			s.Devices = deviceList(v, env)
 		case "build":
 			s.Build = true
 		case "platform":
