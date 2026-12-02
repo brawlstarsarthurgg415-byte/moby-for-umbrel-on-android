@@ -250,6 +250,8 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"packages:",
 		"  - docker.io",
 		"  - docker-compose",
+		"  - qemu-user-static",
+		"  - binfmt-support",
 		"  - openssh-server",
 		"  - rsync",
 		"write_files:",
