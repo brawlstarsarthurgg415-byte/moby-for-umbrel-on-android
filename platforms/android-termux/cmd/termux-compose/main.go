@@ -189,8 +189,30 @@ func cmdCheck(o opts) error {
 			continue
 		}
 		v := compose.Classify(s)
-		fmt.Printf("%-20s %-8s %s\n", n, v.Tier, strings.Join(v.Reasons, "; "))
-		fmt.Printf("%-20s image=%s\n", "", s.Image)
+		platform, platformErr := servicePlatform(s, "linux/arm64")
+		if platformErr != nil {
+			fmt.Printf("%-20s BLOCKED   %s\n", n, platformErr)
+			continue
+		}
+		qemuReady := false
+		if platform == "linux/amd64" {
+			_, qemuErr := exec.LookPath("qemu-x86_64")
+			qemuReady = qemuErr == nil
+		}
+		reason := strings.Join(v.Reasons, "; ")
+		if platform == "linux/amd64" {
+			if qemuReady {
+				reason = strings.TrimSpace(reason + "; QEMU user-mode available (userspace emulation only)")
+			} else {
+				reason = strings.TrimSpace(reason + "; install qemu-user-x86-64 for this userspace architecture")
+			}
+		}
+		if required := kernelRequirement(s); required != "" {
+			fmt.Printf("%-20s VM-LAB  %s\n", n, required)
+		} else {
+			fmt.Printf("%-20s %-8s %s\n", n, v.Tier, reason)
+		}
+		fmt.Printf("%-20s image=%s platform=%s\n", "", s.Image, platform)
 	}
 	return nil
 }
@@ -251,12 +273,13 @@ func cmdUp(o opts) error {
 	if err != nil {
 		return err
 	}
-	parts := strings.SplitN(o.arch, "/", 2)
-	if len(parts) != 2 {
-		return fmt.Errorf("platform must be OS/ARCH")
+	// QEMU user-mode is a narrow fallback for foreign-architecture
+	// userspace. It cannot satisfy kernel, device, namespace or cgroup needs.
+	qemuX86, qemuErr := exec.LookPath("qemu-x86_64")
+	if qemuErr != nil {
+		qemuX86 = ""
 	}
-	reg, err := oci.NewRegistry(layout, oci.PullOptions{PlatformOS: parts[0], PlatformArchitecture: parts[1],
-		MaxBlobBytes: 2 << 30, MaxTotalBytes: 6 << 30})
+	defaultPlatform, err := normalizePlatform(o.arch)
 	if err != nil {
 		return err
 	}
@@ -269,12 +292,27 @@ func cmdUp(o opts) error {
 			continue
 		}
 		v := compose.Classify(s)
-		if skip := unsupported(s, v); skip != "" {
+		platform, platformErr := servicePlatform(s, defaultPlatform)
+		if platformErr != nil {
+			fmt.Printf("BLOCK %-18s %v\n", name, platformErr)
+			blocked = append(blocked, name+": "+platformErr.Error())
+			continue
+		}
+		if skip := unsupportedForPlatform(s, v, platform, qemuX86 != ""); skip != "" {
 			fmt.Printf("BLOCK %-18s %s\n", name, skip)
 			blocked = append(blocked, name+": "+skip)
 			continue
 		}
-		spec, err := prepare(o, layout, reg, prootBin, feat, s)
+		parts := strings.SplitN(platform, "/", 2)
+		reg, registryErr := oci.NewRegistry(layout, oci.PullOptions{
+			PlatformOS: parts[0], PlatformArchitecture: parts[1],
+			MaxBlobBytes: 2 << 30, MaxTotalBytes: 6 << 30,
+		})
+		if registryErr != nil {
+			blocked = append(blocked, name+": registry platform: "+registryErr.Error())
+			continue
+		}
+		spec, err := prepare(o, layout, reg, prootBin, feat, s, platform, qemuX86)
 		if err != nil {
 			fmt.Printf("FAIL  %-18s %v\n", name, err)
 			blocked = append(blocked, name+": "+err.Error())
@@ -318,20 +356,91 @@ func cmdUp(o opts) error {
 	}
 }
 
-// unsupported returns why a service is refused right now ("" = can run).
-func unsupported(s *compose.Service, v compose.Verdict) string {
-	// Only the NATIVE tier is currently implemented end-to-end. ADAPT and
-	// EMULATE describe future work; silently running them would ignore Compose
-	// semantics such as port publishing, user IDs, capabilities or devices.
-	if v.Tier != compose.Native {
-		return "NOT SUPPORTED YET (requires an Android adaptation or real VM): " + strings.Join(v.Reasons, "; ")
+// normalizePlatform accepts the Docker OS/architecture spelling and
+// rejects unsupported architectures before registry downloads begin.
+func normalizePlatform(value string) (string, error) {
+	value = strings.ToLower(strings.TrimSpace(value))
+	parts := strings.Split(value, "/")
+	if len(parts) < 2 || parts[0] != "linux" {
+		return "", fmt.Errorf("unsupported image platform %q (expected linux/arm64 or linux/amd64)", value)
+	}
+	arch := parts[1]
+	switch arch {
+	case "aarch64":
+		arch = "arm64"
+	case "x86_64":
+		arch = "amd64"
+	}
+	if arch != "arm64" && arch != "amd64" {
+		return "", fmt.Errorf("unsupported image architecture %q (supported: arm64, amd64)", parts[1])
+	}
+	return "linux/" + arch, nil
+}
+
+func servicePlatform(s *compose.Service, fallback string) (string, error) {
+	requested := strings.TrimSpace(s.Platform)
+	if requested == "" {
+		requested = fallback
+	}
+	return normalizePlatform(requested)
+}
+
+func kernelRequirement(s *compose.Service) string {
+	if s.Privileged {
+		return "privileged service needs a real guest kernel; VM Lab is not enabled yet"
+	}
+	if len(s.Devices) > 0 {
+		return "host device access needs a real guest kernel; VM Lab is not enabled yet"
+	}
+	for _, volume := range s.Volumes {
+		if strings.Contains(volume, "docker.sock") {
+			return "Docker socket access needs an Engine inside VM Lab; not enabled yet"
+		}
 	}
 	return ""
 }
 
-func prepare(o opts, layout *oci.Layout, reg *oci.Registry, prootBin string, feat runner.Features, s *compose.Service) (svc.Spec, error) {
+func unsupportedForPlatform(s *compose.Service, v compose.Verdict, platform string, qemuX86Available bool) string {
+	if required := kernelRequirement(s); required != "" {
+		return required
+	}
+	if s.Build {
+		return "Compose build is not implemented; publish an OCI image first"
+	}
+	if len(s.Unsupported) > 0 {
+		return "unsupported Compose keys: " + strings.Join(s.Unsupported, ", ")
+	}
+	if s.NetworkMode != "" && s.NetworkMode != "default" {
+		return "network_mode " + s.NetworkMode + " needs a real networking adapter"
+	}
+	if len(s.Ports) > 0 {
+		return "Compose port publishing is not implemented by the unrooted Termux runner"
+	}
+	if s.User != "" {
+		return "container user switching is not implemented; execution uses the Termux app UID"
+	}
+	if len(s.CapAdd) > 0 {
+		return "cap_add cannot be granted by the Android app sandbox"
+	}
+	if platform == "linux/amd64" && !qemuX86Available {
+		return "linux/amd64 image needs qemu-x86_64; install qemu-user-x86-64"
+	}
+	if platform == "linux/arm64" && v.Tier == compose.Emulate {
+		return "this ARM64 service requires kernel emulation, which is not available in PRoot"
+	}
+	if v.Tier == compose.Adapt {
+		return "service requires an adaptation not implemented by this runtime: " + strings.Join(v.Reasons, "; ")
+	}
+	return ""
+}
+
+func safeCacheKey(image, platform string) string {
+	return safeName(image) + "_" + strings.ReplaceAll(platform, "/", "_")
+}
+
+func prepare(o opts, layout *oci.Layout, reg *oci.Registry, prootBin string, feat runner.Features, s *compose.Service, platform, qemuX86 string) (svc.Spec, error) {
 	var spec svc.Spec
-	cache := filepath.Join(o.data, "images", safeName(s.Image)+".json")
+	cache := filepath.Join(o.data, "images", safeCacheKey(s.Image, platform)+".json")
 	var res oci.PullResult
 	if b, err := os.ReadFile(cache); err == nil && !o.pull {
 		if json.Unmarshal(b, &res) != nil {
@@ -351,7 +460,7 @@ func prepare(o opts, layout *oci.Layout, reg *oci.Registry, prootBin string, fea
 	if err != nil {
 		return spec, err
 	}
-	rf := filepath.Join(o.data, "rootfs", safeName(s.Image))
+	rf := filepath.Join(o.data, "rootfs", safeCacheKey(s.Image, platform))
 	if err := runner.BuildRootfs(layout, res.Layers, rf); err != nil {
 		return spec, err
 	}
@@ -376,8 +485,11 @@ func prepare(o opts, layout *oci.Layout, reg *oci.Registry, prootBin string, fea
 		user = img.User
 	}
 	qemu := ""
-	if strings.Contains(s.Platform, "amd64") || strings.Contains(s.Platform, "x86") {
-		qemu = "qemu-x86_64"
+	if platform == "linux/amd64" {
+		if qemuX86 == "" {
+			return spec, fmt.Errorf("qemu-x86_64 disappeared after compatibility planning")
+		}
+		qemu = qemuX86
 	}
 	cmd, err := runner.Command(runner.Options{ProotPath: prootBin, Features: feat, Rootfs: rf, Binds: binds,
 		WorkingDir: wd, FakeRoot: user == "" || user == "root" || user == "0", QemuUser: qemu, Argv: argv})
