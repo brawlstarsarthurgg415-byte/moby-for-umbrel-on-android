@@ -74,6 +74,7 @@ func serviceNeedsVMLab(service *compose.Service, platform string, qemuX86Availab
 	}
 	if len(service.Unsupported) > 0 { return true, "Compose fields handled by Docker Compose in VM Lab: "+strings.Join(service.Unsupported, ", "), nil }
 	if service.Build { return true, "image build requires the guest Docker builder", nil }
+	if service.Restart != "" && service.Restart != "no" { return true, "container restart policy requires Docker Engine in VM Lab", nil }
 	if len(service.Ports) > 0 { return true, "published ports require VM Lab port forwarding", nil }
 	if service.NetworkMode == "host" { return false, "", fmt.Errorf("service %q uses network_mode: host; VM Lab host networking is isolated from Android and cannot expose the app to the phone", service.Name) }
 	if service.NetworkMode != "" && service.NetworkMode != "default" { return true, "custom network mode requires the guest Linux network stack", nil }
@@ -91,6 +92,7 @@ func serviceNeedsVMLab(service *compose.Service, platform string, qemuX86Availab
 // service needs guest-kernel or full Docker Compose behavior. Splitting a
 // dependency graph across host PRoot and guest Docker would break service DNS.
 func projectVMLabReason(o opts, project *compose.Project) (bool, string, error) {
+	if len(project.Unsupported) > 0 { return true, "project-level Docker resources require VM Lab: "+strings.Join(project.Unsupported, ", "), nil }
 	defaultPlatform, err := normalizePlatform(o.arch)
 	if err != nil { return false, "", err }
 	_, qemuErr := exec.LookPath("qemu-x86_64")
