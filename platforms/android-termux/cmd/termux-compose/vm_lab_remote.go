@@ -446,11 +446,13 @@ func vmLabCompose(o opts, project *compose.Project, action string) error {
 	case "up":
 		args = append(args, "up")
 		if o.detach { args = append(args, "--detach") }
+		if o.build { args = append(args, "--build") }
 		if o.removeOrphans { args = append(args, "--remove-orphans") }
 	case "pull":
 		args = append(args, "pull")
 	case "down":
 		args = append(args, "down")
+		if o.removeOrphans { args = append(args, "--remove-orphans") }
 	case "rm":
 		args = append(args, "rm")
 		if o.force { args = append(args, "--force") }
