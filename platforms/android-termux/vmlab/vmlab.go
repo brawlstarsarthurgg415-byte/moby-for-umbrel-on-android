@@ -1,0 +1,634 @@
+package vmlab
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultImageURL = "https://cloud.debian.org/images/cloud/trixie/20260706-2531/debian-13-generic-arm64.qcow2"
+	defaultImageSHA = "b8a05fc7c18deff0aa213ddbdc883ccfaeeee1478f12d608e9da97a7aaaac5f9"
+	dockerGuestAddr = "127.0.0.1:2376"
+	defaultRAMMiB = 1024
+	defaultCPUs = 2
+	defaultDiskGiB = 12
+)
+
+type Config struct {
+	Root string
+	Home string
+	QEMU string
+	QEMUImg string
+	FirmwareCode string
+	FirmwareVars string
+	ImageURL string
+	ImageSHA256 string
+	RAMMiB int
+	CPUs int
+	DiskGiB int
+	BootTimeout time.Duration
+	Logger *log.Logger
+}
+
+type Status struct {
+	Ready bool `json:"ready"`
+	Starting bool `json:"starting"`
+	PID int `json:"pid,omitempty"`
+	Backend string `json:"backend"`
+	Guest string `json:"guest"`
+	DockerAPI string `json:"dockerApi"`
+	SSH string `json:"ssh"`
+	HomeShare string `json:"homeShare"`
+	LastError string `json:"lastError,omitempty"`
+	StartedAt time.Time `json:"startedAt,omitempty"`
+}
+
+type Lab struct {
+	cfg Config
+	mu sync.RWMutex
+	cmd *exec.Cmd
+	done chan struct{}
+	ready bool
+	starting bool
+	lastErr error
+	started time.Time
+	forwards map[int]int
+	qmpPath string
+	serialPath string
+	seedServer *http.Server
+	dockerProxy http.Handler
+}
+
+func New(cfg Config) (*Lab, error) {
+	if cfg.Root == "" { return nil, errors.New("VM Lab root directory is required") }
+	root, err := filepath.Abs(cfg.Root)
+	if err != nil { return nil, err }
+	home := cfg.Home
+	if home == "" {
+		home, err = os.UserHomeDir()
+		if err != nil { return nil, err }
+	}
+	home, err = filepath.Abs(home)
+	if err != nil { return nil, err }
+	if strings.ContainsAny(home, ",\r\n") {
+		return nil, fmt.Errorf("Termux home path cannot contain commas or newlines: %q", home)
+	}
+	if cfg.QEMU == "" { cfg.QEMU = os.Getenv("UMBREL_QEMU_SYSTEM_AARCH64") }
+	if cfg.QEMU == "" { cfg.QEMU = "qemu-system-aarch64" }
+	if cfg.QEMUImg == "" { cfg.QEMUImg = os.Getenv("UMBREL_QEMU_IMG") }
+	if cfg.QEMUImg == "" { cfg.QEMUImg = "qemu-img" }
+	if cfg.ImageURL == "" { cfg.ImageURL = defaultImageURL }
+	if cfg.ImageSHA256 == "" { cfg.ImageSHA256 = defaultImageSHA }
+	if cfg.RAMMiB == 0 { cfg.RAMMiB = defaultRAMMiB }
+	if cfg.CPUs == 0 { cfg.CPUs = defaultCPUs }
+	if cfg.DiskGiB == 0 { cfg.DiskGiB = defaultDiskGiB }
+	if cfg.BootTimeout == 0 { cfg.BootTimeout = 20 * time.Minute }
+	if cfg.RAMMiB < 768 || cfg.RAMMiB > 2048 { return nil, errors.New("VM Lab RAM must be between 768 and 2048 MiB") }
+	if cfg.CPUs < 1 || cfg.CPUs > 4 { return nil, errors.New("VM Lab vCPU count must be between 1 and 4") }
+	if cfg.DiskGiB < 8 || cfg.DiskGiB > 64 { return nil, errors.New("VM Lab disk must be between 8 and 64 GiB") }
+	if len(cfg.ImageSHA256) != 64 { return nil, errors.New("VM Lab image SHA-256 must contain 64 hexadecimal characters") }
+	if _, err := hex.DecodeString(cfg.ImageSHA256); err != nil { return nil, errors.New("VM Lab image SHA-256 is not hexadecimal") }
+	parsed, err := url.Parse(cfg.ImageURL)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" { return nil, errors.New("VM Lab base image must use an HTTPS URL") }
+	if cfg.Logger == nil { cfg.Logger = log.New(os.Stderr, "[vm-lab] ", log.LstdFlags) }
+	cfg.Root, cfg.Home = root, home
+	for _, dir := range []string{root, filepath.Join(root, "images"), filepath.Join(root, "runtime"), filepath.Join(root, "ssh"), filepath.Join(root, "logs")} {
+		if err := os.MkdirAll(dir, 0700); err != nil { return nil, fmt.Errorf("create VM Lab directory %s: %w", dir, err) }
+	}
+	target, _ := url.Parse("http://" + dockerGuestAddr)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		http.Error(w, "VM Lab Docker guest is not ready: "+err.Error(), http.StatusServiceUnavailable)
+	}
+	return &Lab{
+		cfg: cfg,
+		forwards: make(map[int]int),
+		dockerProxy: proxy,
+		qmpPath: filepath.Join(root, "runtime", "qmp.sock"),
+		serialPath: filepath.Join(root, "logs", "guest-serial.log"),
+	}, nil
+}
+
+func (l *Lab) imagePaths() (string, string) {
+	return filepath.Join(l.cfg.Root, "images", "debian-13-arm64-base.qcow2"),
+		filepath.Join(l.cfg.Root, "images", "vm-lab.qcow2")
+}
+
+func firstFile(candidates []string) (string, error) {
+	for _, candidate := range candidates {
+		if candidate == "" { continue }
+		info, err := os.Stat(candidate)
+		if err == nil && info.Mode().IsRegular() && info.Size() > 0 { return candidate, nil }
+	}
+	return "", errors.New("no readable candidate was found")
+}
+
+func (l *Lab) firmwarePaths() (string, string, error) {
+	prefix := os.Getenv("PREFIX")
+	if prefix == "" { prefix = "/data/data/com.termux/files/usr" }
+	code, err := firstFile([]string{
+		l.cfg.FirmwareCode,
+		filepath.Join(prefix, "share/qemu/edk2-aarch64-code.fd"),
+		filepath.Join(prefix, "share/AAVMF/AAVMF_CODE.fd"),
+		filepath.Join(prefix, "share/edk2/aarch64/QEMU_EFI.fd"),
+	})
+	if err != nil { return "", "", fmt.Errorf("ARM64 UEFI code firmware missing: %w", err) }
+	vars, err := firstFile([]string{
+		l.cfg.FirmwareVars,
+		filepath.Join(prefix, "share/qemu/edk2-aarch64-vars.fd"),
+		filepath.Join(prefix, "share/AAVMF/AAVMF_VARS.fd"),
+		filepath.Join(prefix, "share/edk2/aarch64/QEMU_VARS.fd"),
+	})
+	if err != nil { return "", "", fmt.Errorf("ARM64 UEFI variables firmware missing: %w", err) }
+	return code, vars, nil
+}
+
+func verifySHA256(path, expected string) error {
+	file, err := os.Open(path)
+	if err != nil { return err }
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil { return err }
+	if fmt.Sprintf("%x", hash.Sum(nil)) != strings.ToLower(expected) { return errors.New("SHA-256 mismatch") }
+	return nil
+}
+
+func (l *Lab) downloadBase(ctx context.Context, destination string) error {
+	if err := verifySHA256(destination, l.cfg.ImageSHA256); err == nil { return nil }
+	tmp := destination + ".download"
+	_ = os.Remove(tmp)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, l.cfg.ImageURL, nil)
+	if err != nil { return err }
+	client := &http.Client{
+		Timeout: 20 * time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "https" { return errors.New("VM Lab image download redirected away from HTTPS") }
+			if len(via) >= 5 { return errors.New("too many VM Lab image redirects") }
+			return nil
+		},
+	}
+	response, err := client.Do(request)
+	if err != nil { return fmt.Errorf("download Debian ARM64 cloud image: %w", err) }
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK { return fmt.Errorf("download Debian ARM64 cloud image: HTTP %s", response.Status) }
+	if response.ContentLength > 2<<30 { return errors.New("VM Lab base image exceeds the 2 GiB safety limit") }
+	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil { return err }
+	written, copyErr := io.Copy(file, io.LimitReader(response.Body, (2<<30)+1))
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if copyErr != nil { _ = os.Remove(tmp); return copyErr }
+	if syncErr != nil { _ = os.Remove(tmp); return syncErr }
+	if closeErr != nil { _ = os.Remove(tmp); return closeErr }
+	if written > 2<<30 { _ = os.Remove(tmp); return errors.New("VM Lab base image exceeds the 2 GiB safety limit") }
+	if err := verifySHA256(tmp, l.cfg.ImageSHA256); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("Debian ARM64 image checksum verification failed: %w", err)
+	}
+	if err := os.Rename(tmp, destination); err != nil { _ = os.Remove(tmp); return err }
+	return nil
+}
+
+func (l *Lab) ensureSSHKey(ctx context.Context) (string, error) {
+	private := filepath.Join(l.cfg.Root, "ssh", "id_ed25519")
+	public := private + ".pub"
+	if _, err := os.Stat(private); err == nil {
+		if _, err := os.Stat(public); err == nil {
+			data, readErr := os.ReadFile(public)
+			if readErr == nil { return strings.TrimSpace(string(data)), nil }
+		}
+	}
+	_ = os.Remove(private)
+	_ = os.Remove(public)
+	cmd := exec.CommandContext(ctx, "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", private, "-C", "umbrel-vm-lab")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("create VM Lab SSH key (install openssh in Termux): %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	if err := os.Chmod(private, 0600); err != nil { return "", err }
+	data, err := os.ReadFile(public)
+	if err != nil { return "", err }
+	return strings.TrimSpace(string(data)), nil
+}
+
+func (l *Lab) cloudInitUserData(publicKey string) string {
+	lines := []string{
+		"#cloud-config",
+		"users:",
+		"  - default",
+		"  - name: umbrel",
+		"    gecos: Umbrel VM Lab",
+		"    groups: [sudo, docker]",
+		"    shell: /bin/bash",
+		"    lock_passwd: true",
+		"    sudo: [\"ALL=(ALL) NOPASSWD:ALL\"]",
+		"    ssh_authorized_keys:",
+		"      - " + publicKey,
+		"ssh_pwauth: false",
+		"disable_root: true",
+		"package_update: true",
+		"package_upgrade: false",
+		"packages:",
+		"  - docker.io",
+		"  - docker-compose",
+		"  - openssh-server",
+		"  - rsync",
+		"write_files:",
+		"  - path: /etc/systemd/system/docker.service.d/10-vm-lab.conf",
+		"    permissions: \"0644\"",
+		"    content: |",
+		"      [Service]",
+		"      ExecStart=",
+		"      ExecStart=/usr/sbin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock -H tcp://0.0.0.0:2375",
+		"  - path: /etc/fstab",
+		"    permissions: \"0644\"",
+		"    append: true",
+		"    content: |",
+		"      termuxhome /mnt/termuxhome 9p trans=virtio,version=9p2000.L,cache=loose,nofail,_netdev 0 0",
+		"runcmd:",
+		"  - [mkdir, -p, /mnt/termuxhome]",
+		"  - [mkdir, -p, /usr/libexec/docker/cli-plugins]",
+		"  - [ln, -sf, /usr/bin/docker-compose, /usr/libexec/docker/cli-plugins/docker-compose]",
+		"  - [systemctl, daemon-reload]",
+		"  - [systemctl, enable, --now, ssh]",
+		"  - [systemctl, enable, --now, docker]",
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func randomToken() (string, error) {
+	var data [24]byte
+	if _, err := rand.Read(data[:]); err != nil { return "", err }
+	return hex.EncodeToString(data[:]), nil
+}
+
+func (l *Lab) startSeedServer(publicKey string) (string, error) {
+	token, err := randomToken()
+	if err != nil { return "", err }
+	mux := http.NewServeMux()
+	userData := l.cloudInitUserData(publicKey)
+	metaData := "instance-id: umbrel-vm-lab-01\nlocal-hostname: umbrel-vm-lab\n"
+	prefix := "/" + token + "/"
+	mux.HandleFunc(prefix+"user-data", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/cloud-config")
+		_, _ = io.WriteString(w, userData)
+	})
+	mux.HandleFunc(prefix+"meta-data", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/yaml")
+		_, _ = io.WriteString(w, metaData)
+	})
+	listener, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil { return "", fmt.Errorf("start NoCloud seed server: %w", err) }
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	l.mu.Lock()
+	l.seedServer = server
+	l.mu.Unlock()
+	go func() {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			l.cfg.Logger.Printf("NoCloud seed server stopped: %v", err)
+		}
+	}()
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+	return "http://10.0.2.2:" + port + prefix, nil
+}
+
+func (l *Lab) stopSeedServer() {
+	l.mu.Lock()
+	server := l.seedServer
+	l.seedServer = nil
+	l.mu.Unlock()
+	if server != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = server.Shutdown(ctx)
+		cancel()
+	}
+}
+
+func (l *Lab) ensureOverlay(ctx context.Context, base, overlay string) error {
+	if _, err := os.Stat(overlay); errors.Is(err, os.ErrNotExist) {
+		cmd := exec.CommandContext(ctx, l.cfg.QEMUImg, "create", "-f", "qcow2", "-F", "qcow2", "-b", base, overlay)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("create shared VM Lab disk: %w: %s", err, strings.TrimSpace(string(output)))
+		}
+	}
+	cmd := exec.CommandContext(ctx, l.cfg.QEMUImg, "resize", overlay, strconv.Itoa(l.cfg.DiskGiB)+"G")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("resize shared VM Lab disk: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+func (l *Lab) qemuArguments(code, vars, overlay, seedURL string) []string {
+	args := []string{
+		"-machine", "virt,accel=tcg",
+		"-cpu", "max",
+		"-smp", strconv.Itoa(l.cfg.CPUs),
+		"-m", strconv.Itoa(l.cfg.RAMMiB),
+		"-display", "none",
+		"-monitor", "none",
+		"-no-reboot",
+		"-rtc", "base=utc",
+		"-serial", "file:" + l.serialPath,
+		"-qmp", "unix:" + l.qmpPath + ",server=on,wait=off",
+		"-drive", "if=pflash,format=raw,readonly=on,file=" + code,
+		"-drive", "if=pflash,format=raw,file=" + vars,
+		"-drive", "if=none,id=labdisk,format=qcow2,file=" + overlay,
+		"-device", "virtio-blk-device,drive=labdisk",
+		"-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:2376-:2375",
+		"-device", "virtio-net-device,netdev=net0",
+		"-virtfs", "local,path=" + l.cfg.Home + ",mount_tag=termuxhome,security_model=none,id=termuxhome",
+		"-smbios", "type=1,serial=ds=nocloud-net;s=" + seedURL,
+	}
+	shared := filepath.Join(l.cfg.Home, "storage", "shared")
+	if info, err := os.Stat(shared); err == nil && info.IsDir() && !strings.ContainsAny(shared, ",\r\n") {
+		args = append(args, "-virtfs", "local,path="+shared+",mount_tag=termuxshared,security_model=none,id=termuxshared")
+	}
+	return args
+}
+
+func (l *Lab) Start(ctx context.Context) error {
+	l.mu.Lock()
+	if l.ready { l.mu.Unlock(); return nil }
+	if l.starting { l.mu.Unlock(); return errors.New("VM Lab is already starting") }
+	l.starting = true
+	l.lastErr = nil
+	l.mu.Unlock()
+
+	err := l.startGuest(ctx)
+	l.mu.Lock()
+	l.starting = false
+	if err != nil { l.lastErr = err; l.ready = false }
+	l.mu.Unlock()
+	return err
+}
+
+func (l *Lab) startGuest(ctx context.Context) error {
+	if _, err := exec.LookPath(l.cfg.QEMU); err != nil { return fmt.Errorf("QEMU ARM64 system emulator not found: %w", err) }
+	if _, err := exec.LookPath(l.cfg.QEMUImg); err != nil { return fmt.Errorf("qemu-img not found: %w", err) }
+	if _, err := exec.LookPath("ssh-keygen"); err != nil { return errors.New("ssh-keygen not found; install the Termux openssh package") }
+	if _, err := exec.CommandContext(ctx, l.cfg.QEMU, "--version").CombinedOutput(); err != nil {
+		return fmt.Errorf("QEMU ARM64 could not start: %w", err)
+	}
+	if _, err := exec.CommandContext(ctx, l.cfg.QEMUImg, "--version").CombinedOutput(); err != nil {
+		return fmt.Errorf("qemu-img could not start: %w", err)
+	}
+	code, varsSource, err := l.firmwarePaths()
+	if err != nil { return err }
+	base, overlay := l.imagePaths()
+	l.cfg.Logger.Printf("checking pinned Debian ARM64 base image at %s", l.cfg.ImageURL)
+	if err := l.downloadBase(ctx, base); err != nil { return err }
+	if err := l.ensureOverlay(ctx, base, overlay); err != nil { return err }
+	vars := filepath.Join(l.cfg.Root, "runtime", "uefi-vars.fd")
+	if _, err := os.Stat(vars); errors.Is(err, os.ErrNotExist) {
+		if err := copyFile(varsSource, vars); err != nil { return fmt.Errorf("copy UEFI variable store: %w", err) }
+	}
+	publicKey, err := l.ensureSSHKey(ctx)
+	if err != nil { return err }
+	seedURL, err := l.startSeedServer(publicKey)
+	if err != nil { return err }
+	defer l.stopSeedServer()
+
+	_ = os.Remove(l.qmpPath)
+	serial, err := os.OpenFile(l.serialPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil { return err }
+	args := l.qemuArguments(code, vars, overlay, seedURL)
+	cmd := exec.Command(l.cfg.QEMU, args...)
+	cmd.Stdout, cmd.Stderr = serial, serial
+	if err := cmd.Start(); err != nil {
+		_ = serial.Close()
+		return fmt.Errorf("start shared ARM64 VM Lab guest: %w", err)
+	}
+	l.mu.Lock()
+	l.cmd = cmd
+	l.done = make(chan struct{})
+	l.started = time.Now()
+	l.mu.Unlock()
+
+	go func() {
+		waitErr := cmd.Wait()
+		_ = serial.Close()
+		l.mu.Lock()
+		l.cmd = nil
+		l.ready = false
+		if waitErr != nil && l.lastErr == nil { l.lastErr = fmt.Errorf("QEMU VM Lab guest exited: %w", waitErr) }
+		if l.done != nil { close(l.done); l.done = nil }
+		l.mu.Unlock()
+	}()
+
+	l.cfg.Logger.Printf("started one persistent ARM64 guest (TCG, %d vCPU, %d MiB RAM); provisioning Docker and Compose", l.cfg.CPUs, l.cfg.RAMMiB)
+	bootCtx, cancel := context.WithTimeout(ctx, l.cfg.BootTimeout)
+	defer cancel()
+	if err := l.waitDockerReady(bootCtx); err != nil {
+		_ = l.Stop(context.Background())
+		return err
+	}
+	l.mu.Lock()
+	l.ready = true
+	l.lastErr = nil
+	l.mu.Unlock()
+	l.cfg.Logger.Printf("shared VM Lab guest is ready; Docker API is loopback-only on the Android host")
+	return nil
+}
+
+func copyFile(source, destination string) error {
+	input, err := os.Open(source)
+	if err != nil { return err }
+	defer input.Close()
+	output, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if errors.Is(err, os.ErrExist) { return nil }
+	if err != nil { return err }
+	_, copyErr := io.Copy(output, input)
+	syncErr := output.Sync()
+	closeErr := output.Close()
+	if copyErr != nil { _ = os.Remove(destination); return copyErr }
+	if syncErr != nil { _ = os.Remove(destination); return syncErr }
+	return closeErr
+}
+
+func (l *Lab) waitDockerReady(ctx context.Context) error {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	client := &http.Client{Timeout: 2 * time.Second}
+	for {
+		request, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+dockerGuestAddr+"/_ping", nil)
+		response, err := client.Do(request)
+		if err == nil {
+			body, _ := io.ReadAll(io.LimitReader(response.Body, 128))
+			response.Body.Close()
+			if response.StatusCode == http.StatusOK && strings.TrimSpace(string(body)) == "OK" {
+				if tcpReady("127.0.0.1:2222", time.Second) { return nil }
+			}
+		}
+		l.mu.RLock()
+		cmd, done := l.cmd, l.done
+		l.mu.RUnlock()
+		if cmd == nil || done == nil { return errors.New("QEMU VM Lab guest exited before Docker became ready; inspect guest-serial.log") }
+		select {
+		case <-ctx.Done(): return fmt.Errorf("VM Lab guest did not finish cloud-init and start Docker: %w", ctx.Err())
+		case <-done: return errors.New("QEMU VM Lab guest exited before Docker became ready; inspect guest-serial.log")
+		case <-ticker.C:
+		}
+	}
+}
+
+func tcpReady(address string, timeout time.Duration) bool {
+	conn, err := net.DialTimeout("tcp", address, timeout)
+	if err != nil { return false }
+	_ = conn.Close()
+	return true
+}
+
+func (l *Lab) Ready() bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.ready
+}
+
+func (l *Lab) Status() Status {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	status := Status{
+		Ready: l.ready, Starting: l.starting,
+		Backend: "QEMU ARM64 guest + Docker Engine",
+		Guest: "Debian 13 ARM64",
+		DockerAPI: "127.0.0.1:2376 (guest) via 127.0.0.1:2375 (host proxy)",
+		SSH: "127.0.0.1:2222",
+		HomeShare: l.cfg.Home + " -> /mnt/termuxhome",
+		StartedAt: l.started,
+	}
+	if l.cmd != nil && l.cmd.Process != nil { status.PID = l.cmd.Process.Pid }
+	if l.lastErr != nil { status.LastError = l.lastErr.Error() }
+	return status
+}
+
+func (l *Lab) Stop(ctx context.Context) error {
+	l.mu.RLock()
+	cmd, done := l.cmd, l.done
+	l.mu.RUnlock()
+	if cmd == nil || done == nil { return nil }
+	_ = l.qmpCommand("system_powerdown", nil)
+	select {
+	case <-done: return nil
+	case <-ctx.Done():
+		_ = cmd.Process.Kill()
+		select { case <-done: case <-time.After(2 * time.Second): }
+		return ctx.Err()
+	case <-time.After(30 * time.Second):
+		_ = cmd.Process.Kill()
+		select { case <-done: case <-time.After(2 * time.Second): }
+		return errors.New("VM Lab guest required a forced stop; persistent disk was retained")
+	}
+}
+
+func (l *Lab) qmpCommand(execute string, arguments map[string]any) error {
+	conn, err := net.DialTimeout("unix", l.qmpPath, 2*time.Second)
+	if err != nil { return err }
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	decoder := json.NewDecoder(bufio.NewReader(conn))
+	encoder := json.NewEncoder(conn)
+	var greeting map[string]any
+	if err := decoder.Decode(&greeting); err != nil { return err }
+	if _, ok := greeting["QMP"]; !ok { return errors.New("invalid QMP greeting") }
+	if err := encoder.Encode(map[string]any{"execute": "qmp_capabilities"}); err != nil { return err }
+	if err := readQMPReply(decoder); err != nil { return err }
+	request := map[string]any{"execute": execute}
+	if arguments != nil { request["arguments"] = arguments }
+	if err := encoder.Encode(request); err != nil { return err }
+	return readQMPReply(decoder)
+}
+
+func readQMPReply(decoder *json.Decoder) error {
+	for {
+		var response map[string]any
+		if err := decoder.Decode(&response); err != nil { return err }
+		if _, event := response["event"]; event { continue }
+		if value, ok := response["error"]; ok { return fmt.Errorf("QMP command failed: %v", value) }
+		if _, ok := response["return"]; ok { return nil }
+	}
+}
+
+func (l *Lab) AddForward(hostPort, guestPort int, protocol string) error {
+	if hostPort < 1024 || hostPort > 65535 || guestPort < 1 || guestPort > 65535 {
+		return errors.New("VM Lab forwarded ports must use host ports 1024-65535 and guest ports 1-65535")
+	}
+	if protocol == "" { protocol = "tcp" }
+	if protocol != "tcp" && protocol != "udp" { return errors.New("VM Lab only supports TCP and UDP port forwarding") }
+	if hostPort == 2222 || hostPort == 2376 || hostPort == 2375 { return errors.New("VM Lab host port is reserved for its control channels") }
+	l.mu.RLock()
+	existing, ok := l.forwards[hostPort]
+	ready := l.ready
+	l.mu.RUnlock()
+	if !ready { return errors.New("VM Lab guest is not ready") }
+	if ok {
+		if existing == guestPort { return nil }
+		return fmt.Errorf("VM Lab host port %d is already forwarded to guest port %d", hostPort, existing)
+	}
+	command := fmt.Sprintf("hostfwd_add net0 %s:127.0.0.1:%d-:%d", protocol, hostPort, guestPort)
+	if err := l.qmpCommand("human-monitor-command", map[string]any{"command-line": command}); err != nil {
+		return fmt.Errorf("add VM Lab port forward %d:%d: %w", hostPort, guestPort, err)
+	}
+	l.mu.Lock()
+	l.forwards[hostPort] = guestPort
+	l.mu.Unlock()
+	return nil
+}
+
+func (l *Lab) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/_ping", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "OK")
+	})
+	mux.HandleFunc("/vm-lab/ready", func(w http.ResponseWriter, r *http.Request) {
+		status := l.Status()
+		code := http.StatusOK
+		if !status.Ready { code = http.StatusServiceUnavailable }
+		writeJSON(w, code, status)
+	})
+	mux.HandleFunc("/vm-lab/status", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, http.StatusOK, l.Status()) })
+	mux.HandleFunc("/vm-lab/forward", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost { http.Error(w, "method not allowed", http.StatusMethodNotAllowed); return }
+		var input struct {
+			HostPort int `json:"hostPort"`
+			GuestPort int `json:"guestPort"`
+			Protocol string `json:"protocol"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&input); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := l.AddForward(input.HostPort, input.GuestPort, input.Protocol); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"forwarded": true, "hostPort": input.HostPort, "guestPort": input.GuestPort})
+	})
+	mux.Handle("/", l.dockerProxy)
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
