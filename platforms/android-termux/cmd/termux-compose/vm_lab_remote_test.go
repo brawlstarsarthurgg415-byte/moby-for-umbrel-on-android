@@ -2,6 +2,10 @@ package main
 
 import (
 	"path/filepath"
+	"os"
+	"strings"
+
+	"github.com/moby/moby/v2/platforms/android-termux/compose"
 	"testing"
 
 	"github.com/moby/moby/v2/platforms/android-termux/compose"
@@ -70,4 +74,27 @@ func TestVMBackendStateSurvivesComposeFileChanges(t *testing.T) {
 	if !savedVMBackend(o) { t.Fatal("VM backend choice was not persisted") }
 	clearSavedBackend(o)
 	if savedVMBackend(o) { t.Fatal("VM backend state was not cleared") }
+}
+
+func TestCreateVMLabComposeFileDropsUmbrelConfigOnlyServices(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("UMBREL_ENGINE_DATA_DIR", filepath.Join(home, ".local", "share", "termux-engine"))
+	appDir := filepath.Join(home, "apps", "sample")
+	if err := os.MkdirAll(appDir, 0700); err != nil { t.Fatal(err) }
+	composePath := filepath.Join(appDir, "docker-compose.yml")
+	yaml := "services:\\n  app_proxy:\\n    environment:\\n      APP_PORT: 3000\\n  app:\\n    image: example/app:latest\\n"
+	if err := os.WriteFile(composePath, []byte(yaml), 0600); err != nil { t.Fatal(err) }
+	project, err := compose.ReadFile(composePath, nil)
+	if err != nil { t.Fatal(err) }
+	o := opts{files: multi{composePath}, project: "sample", projectDirectory: appDir}
+	generated, cleanup, err := createVMLabComposeFile(o, project, home)
+	if err != nil { t.Fatal(err) }
+	data, err := os.ReadFile(generated)
+	if err != nil { t.Fatal(err) }
+	if strings.Contains(string(data), "app_proxy") || !strings.Contains(string(data), "example/app:latest") {
+		t.Fatalf("VM Lab compose did not remove config-only Umbrel service:\\n%s", data)
+	}
+	cleanup()
+	if _, err := os.Stat(generated); !os.IsNotExist(err) { t.Fatal("temporary guest Compose file was not removed") }
 }
