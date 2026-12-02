@@ -40,6 +40,7 @@ type opts struct {
 	images   bool
 	envFile  string
 	format   string
+	tailLines int
 	profiles multi
 	detach bool
 	foreground bool
@@ -65,6 +66,7 @@ func main() {
 	fs.Var(&o.profiles, "profile", "ignored (accepted for compatibility)")
 	fs.StringVar(&o.envFile, "env-file", "", "ignored (accepted for compatibility)")
 	fs.StringVar(&o.format, "format", "yaml", "config output format: yaml or json")
+	fs.IntVar(&o.tailLines, "tail", 500, "logs: maximum lines per service")
 	fs.BoolVar(&o.images, "images", false, "config: list images only")
 	fs.BoolVar(&o.detach, "detach", false, "run services in the background and return")
 	fs.BoolVar(&o.detach, "d", false, "run services in the background and return")
@@ -343,6 +345,20 @@ func cmdPull(o opts) error {
 	return nil
 }
 
+func tailLog(data []byte, limit int) []byte {
+	if limit <= 0 {
+		return data
+	}
+	lines := strings.Split(string(data), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) > limit {
+		lines = lines[len(lines)-limit:]
+	}
+	return []byte(strings.Join(lines, "\n") + "\n")
+}
+
 func cmdLogs(o opts) error {
 	state := stateDir(o)
 	if len(o.positional) > 0 {
@@ -352,7 +368,7 @@ func cmdLogs(o opts) error {
 			if err != nil {
 				return fmt.Errorf("logs for service %q unavailable: %w", name, err)
 			}
-			_, _ = os.Stdout.Write(data)
+			_, _ = os.Stdout.Write(tailLog(data, o.tailLines))
 		}
 		return nil
 	}
@@ -361,11 +377,15 @@ func cmdLogs(o opts) error {
 		return fmt.Errorf("no service logs for project %q: %w", o.project, err)
 	}
 	for _, entry := range entries {
-		if entry.IsDir() { continue }
+		if entry.IsDir() {
+			continue
+		}
 		data, readErr := os.ReadFile(filepath.Join(state, "logs", entry.Name()))
-		if readErr != nil { return readErr }
+		if readErr != nil {
+			return readErr
+		}
 		fmt.Fprintf(os.Stdout, "===== %s =====\n", entry.Name())
-		_, _ = os.Stdout.Write(data)
+		_, _ = os.Stdout.Write(tailLog(data, o.tailLines))
 	}
 	return nil
 }
