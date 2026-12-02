@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.in/yaml.v3"
 	"github.com/moby/moby/v2/platforms/android-termux/compose"
 )
 
@@ -222,6 +223,59 @@ func validateVMLabVolumes(project *compose.Project, workingDirectory, home strin
 	return nil
 }
 
+func createVMLabComposeFile(o opts, project *compose.Project, home string) (string, func(), error) {
+	var sources [][]byte
+	for _, file := range o.files {
+		hostFile := file
+		if !filepath.IsAbs(hostFile) { hostFile = filepath.Join(o.projectDirectory, hostFile) }
+		if o.projectDirectory == "" && !filepath.IsAbs(file) {
+			cwd, err := os.Getwd()
+			if err != nil { return "", nil, err }
+			hostFile = filepath.Join(cwd, file)
+		}
+		data, err := os.ReadFile(hostFile)
+		if err != nil { return "", nil, fmt.Errorf("read Compose file %s: %w", file, err) }
+		sources = append(sources, data)
+	}
+	rendered, err := compose.Render(sources, envMap())
+	if err != nil { return "", nil, fmt.Errorf("render merged Compose project for VM Lab: %w", err) }
+	var document yaml.Node
+	if err := yaml.Unmarshal(rendered, &document); err != nil { return "", nil, err }
+	if len(document.Content) == 0 { return "", nil, fmt.Errorf("rendered Compose document is empty") }
+	root := document.Content[0]
+	var services *yaml.Node
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "services" { services = root.Content[i+1]; break }
+	}
+	if services == nil || services.Kind != yaml.MappingNode { return "", nil, fmt.Errorf("rendered Compose document has no services mapping") }
+	for i := 0; i+1 < len(services.Content); {
+		name := services.Content[i].Value
+		if service, ok := project.Services[name]; ok && service.ConfigOnly {
+			services.Content = append(services.Content[:i], services.Content[i+2:]...)
+			continue
+		}
+		i += 2
+	}
+	if len(services.Content) == 0 { return "", nil, fmt.Errorf("all services are Umbrel config-only entries; nothing can run in VM Lab") }
+	rootDir := filepath.Join(vmLabEngineRoot(), "vm-lab", "compose-tmp")
+	if _, err := guestPath(rootDir, home); err != nil { return "", nil, fmt.Errorf("VM Lab temporary Compose directory: %w", err) }
+	if err := os.MkdirAll(rootDir, 0700); err != nil { return "", nil, err }
+	file, err := os.CreateTemp(rootDir, "compose-*.yml")
+	if err != nil { return "", nil, err }
+	name := file.Name()
+	if err := file.Chmod(0600); err != nil { file.Close(); os.Remove(name); return "", nil, err }
+	if _, err := file.Write(renderedDocument(&document)); err != nil { file.Close(); os.Remove(name); return "", nil, err }
+	if err := file.Sync(); err != nil { file.Close(); os.Remove(name); return "", nil, err }
+	if err := file.Close(); err != nil { os.Remove(name); return "", nil, err }
+	return name, func() { _ = os.Remove(name) }, nil
+}
+
+func renderedDocument(document *yaml.Node) []byte {
+	data, err := yaml.Marshal(document)
+	if err != nil { return nil }
+	return data
+}
+
 func vmLabCompose(o opts, project *compose.Project, action string) error {
 	home, err := os.UserHomeDir()
 	if err != nil { return err }
@@ -240,6 +294,13 @@ func vmLabCompose(o opts, project *compose.Project, action string) error {
 	if action == "up" {
 		forwards, err = projectPortForwards(project)
 		if err != nil { return err }
+	}
+	composeFile := ""
+	cleanupCompose := func() {}
+	if project != nil {
+		composeFile, cleanupCompose, err = createVMLabComposeFile(o, project, home)
+		if err != nil { return err }
+		defer cleanupCompose()
 	}
 	if err := ensureVMLabReady(); err != nil { return err }
 	if action == "up" {
@@ -266,12 +327,19 @@ func vmLabCompose(o opts, project *compose.Project, action string) error {
 	lines = append(lines, "cd "+shellQuote(guestWorkingDirectory))
 	var args []string
 	args = append(args, "docker", "compose", "--project-name", o.project)
-	for _, file := range o.files {
-		hostFile := file
-		if !filepath.IsAbs(hostFile) { hostFile = filepath.Join(workingDirectory, hostFile) }
-		guestFile, err := guestPath(hostFile, home)
-		if err != nil { return fmt.Errorf("Compose file %s: %w", file, err) }
+	if composeFile != "" {
+		guestFile, err := guestPath(composeFile, home)
+		if err != nil { return fmt.Errorf("generated VM Lab Compose file: %w", err) }
 		args = append(args, "--file", guestFile)
+		args = append(args, "--project-directory", guestWorkingDirectory)
+	} else {
+		for _, file := range o.files {
+			hostFile := file
+			if !filepath.IsAbs(hostFile) { hostFile = filepath.Join(workingDirectory, hostFile) }
+			guestFile, err := guestPath(hostFile, home)
+			if err != nil { return fmt.Errorf("Compose file %s: %w", file, err) }
+			args = append(args, "--file", guestFile)
+		}
 	}
 	if o.envFile != "" {
 		envFile, err := guestPath(o.envFile, home)
