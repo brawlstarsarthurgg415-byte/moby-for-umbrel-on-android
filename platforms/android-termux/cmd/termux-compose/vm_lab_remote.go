@@ -340,7 +340,7 @@ func createVMLabComposeFile(o opts, project *compose.Project, home string) (stri
 	file, err := os.CreateTemp(rootDir, "compose-*.yml")
 	if err != nil { return "", nil, err }
 	name := file.Name()
-	if err := file.Chmod(0600); err != nil { file.Close(); os.Remove(name); return "", nil, err }
+	if err := file.Chmod(0644); err != nil { file.Close(); os.Remove(name); return "", nil, err }
 	if _, err := file.Write(renderedDocument(&document)); err != nil { file.Close(); os.Remove(name); return "", nil, err }
 	if err := file.Sync(); err != nil { file.Close(); os.Remove(name); return "", nil, err }
 	if err := file.Close(); err != nil { os.Remove(name); return "", nil, err }
