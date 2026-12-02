@@ -30,7 +30,7 @@ jobs:
       - name: Format, vet and test (Linux host, not a device test)
         run: |
           gofmt -w platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/vmlab platforms/android-termux/cmd/termux-engine platforms/android-termux/cmd/termux-compose
-          test -z "$(gofmt -l platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose)"
+          test -z "$(gofmt -l platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/vmlab platforms/android-termux/cmd/termux-engine platforms/android-termux/cmd/termux-compose)"
           sh platforms/android-termux/scripts/run-tests.sh
       - name: Build ARM64 binaries (android and linux targets)
         working-directory: platforms/android-termux
