@@ -49,9 +49,6 @@ services:
     volumes: ["d:/data"]
     command: ["/bin/busybox","sh","-c","echo $FROM_IMAGE-$MINE > /data/out; while true; do sleep 1; done"]
     environment: {MINE: ok}
-  vm:
-    image: test/bb:1
-    privileged: true
 `), 0o644)
 
 	bin := filepath.Join(tmp, "tc")
@@ -62,8 +59,16 @@ services:
 		return []string{c, "-f", yml, "-p", "t", "--data", data}
 	}
 	out, _ := exec.Command(bin, args("check")...).CombinedOutput()
-	if !strings.Contains(string(out), "CONFIG-ONLY") || !strings.Contains(string(out), "EMULATE") {
+	if !strings.Contains(string(out), "CONFIG-ONLY") || !strings.Contains(string(out), "NATIVE") {
 		t.Fatalf("check output: %s", out)
+	}
+	vmYml := filepath.Join(tmp, "vm.yml")
+	if err := os.WriteFile(vmYml, []byte("services:\n  vm:\n    image: test/bb:1\n    privileged: true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vmCheck, _ := exec.Command(bin, "check", "-f", vmYml, "-p", "vm", "--data", data).CombinedOutput()
+	if !strings.Contains(string(vmCheck), "VM-LAB") {
+		t.Fatalf("kernel-dependent service must be routed to VM Lab: %s", vmCheck)
 	}
 	// docker-style invocation: global flags BEFORE the subcommand
 	rendered, err := exec.Command(bin, "--project-name", "t", "--file", yml, "config").CombinedOutput()
@@ -97,9 +102,6 @@ services:
 	ps, _ := exec.Command(bin, args("ps")...).CombinedOutput()
 	if !strings.Contains(string(ps), "app") || !strings.Contains(string(ps), "running") {
 		t.Fatalf("ps: %s", ps)
-	}
-	if !strings.Contains(readOut(), "SKIP  vm") {
-		t.Fatalf("privileged service must be skipped, got:\n%s", readOut())
 	}
 	if out, err := exec.Command(bin, args("down")...).CombinedOutput(); err != nil {
 		t.Fatalf("down: %v %s", err, out)
