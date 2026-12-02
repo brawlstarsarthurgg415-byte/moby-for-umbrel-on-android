@@ -81,7 +81,7 @@ func TestCreateVMLabComposeFileDropsUmbrelConfigOnlyServices(t *testing.T) {
 	appDir := filepath.Join(home, "apps", "sample")
 	if err := os.MkdirAll(appDir, 0700); err != nil { t.Fatal(err) }
 	composePath := filepath.Join(appDir, "docker-compose.yml")
-	yaml := "services:\\n  app_proxy:\\n    environment:\\n      APP_PORT: 3000\\n  app:\\n    image: example/app:latest\\n"
+	yaml := "services:\\n  app_proxy:\\n    environment:\\n      APP_HOST: server\\n      APP_PORT: 3000\\n  server:\\n    image: example/app:latest\\n"
 	if err := os.WriteFile(composePath, []byte(yaml), 0600); err != nil { t.Fatal(err) }
 	project, err := compose.ReadFile(composePath, nil)
 	if err != nil { t.Fatal(err) }
@@ -90,8 +90,8 @@ func TestCreateVMLabComposeFileDropsUmbrelConfigOnlyServices(t *testing.T) {
 	if err != nil { t.Fatal(err) }
 	data, err := os.ReadFile(generated)
 	if err != nil { t.Fatal(err) }
-	if strings.Contains(string(data), "app_proxy") || !strings.Contains(string(data), "example/app:latest") {
-		t.Fatalf("VM Lab compose did not remove config-only Umbrel service:\\n%s", data)
+	if strings.Contains(string(data), "app_proxy") || !strings.Contains(string(data), "example/app:latest") || !strings.Contains(string(data), "3000:3000") {
+		t.Fatalf("VM Lab compose did not remove config-only service and publish app gateway port:\\n%s", data)
 	}
 	cleanup()
 	if _, err := os.Stat(generated); !os.IsNotExist(err) { t.Fatal("temporary guest Compose file was not removed") }
