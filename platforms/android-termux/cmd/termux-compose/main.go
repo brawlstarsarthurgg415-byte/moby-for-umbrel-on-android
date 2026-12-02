@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"go.yaml.in/yaml/v3"
+
 	"github.com/moby/moby/v2/platforms/android-termux/compose"
 	"github.com/moby/moby/v2/platforms/android-termux/oci"
 	"github.com/moby/moby/v2/platforms/android-termux/runner"
@@ -37,10 +39,12 @@ type opts struct {
 	pull     bool
 	images   bool
 	envFile  string
+	format   string
 	profiles multi
 	detach bool
 	foreground bool
 	rawArgs []string
+	positional []string
 }
 
 func main() {
@@ -60,24 +64,33 @@ func main() {
 	// accepted for compatibility with `docker compose up` as used by Umbrel
 	fs.Var(&o.profiles, "profile", "ignored (accepted for compatibility)")
 	fs.StringVar(&o.envFile, "env-file", "", "ignored (accepted for compatibility)")
+	fs.StringVar(&o.format, "format", "yaml", "config output format: yaml or json")
 	fs.BoolVar(&o.images, "images", false, "config: list images only")
 	fs.BoolVar(&o.detach, "detach", false, "run services in the background and return")
 	fs.BoolVar(&o.detach, "d", false, "run services in the background and return")
 	fs.BoolVar(&o.foreground, "foreground", false, "internal: run detached supervisor in foreground")
-	fs.Bool("build", false, "ignored")
-	fs.Bool("remove-orphans", false, "ignored")
+	fs.Bool("build", false, "accepted; image builds are not implemented")
+	fs.Bool("remove-orphans", false, "accepted for compatibility")
+	fs.Bool("force", false, "accepted for compose rm compatibility")
+	fs.Bool("stop", false, "accepted for compose rm compatibility")
+	fs.Bool("quiet", false, "accepted for pull compatibility")
 	_ = fs.Parse(args)
 	o.rawArgs = append([]string(nil), os.Args[1:]...)
+	o.positional = append([]string(nil), fs.Args()...)
 	var err error
 	switch cmd {
 	case "config":
 		err = cmdConfig(o)
 	case "check":
 		err = cmdCheck(o)
+	case "pull":
+		err = cmdPull(o)
 	case "up":
 		err = cmdUp(o)
-	case "down":
+	case "down", "rm":
 		err = cmdDown(o)
+	case "logs":
+		err = cmdLogs(o)
 	case "ps":
 		err = cmdPs(o)
 	default:
@@ -160,8 +173,24 @@ func cmdConfig(o opts) error {
 	if err != nil {
 		return err
 	}
-	_, err = os.Stdout.Write(out)
-	return err
+	switch strings.ToLower(o.format) {
+	case "", "yaml", "yml":
+		_, err = os.Stdout.Write(out)
+		return err
+	case "json":
+		var value any
+		if err := yaml.Unmarshal(out, &value); err != nil {
+			return fmt.Errorf("decode rendered Compose YAML: %w", err)
+		}
+		encoded, err := json.MarshalIndent(value, "", "  ")
+		if err != nil {
+			return fmt.Errorf("encode rendered Compose JSON: %w", err)
+		}
+		_, err = fmt.Fprintln(os.Stdout, string(encoded))
+		return err
+	default:
+		return fmt.Errorf("unsupported config format %q (use yaml or json)", o.format)
+	}
 }
 
 func envMap() map[string]string {
@@ -221,6 +250,124 @@ func stateDir(o opts) string { return filepath.Join(o.data, "projects", o.projec
 
 func safeName(s string) string {
 	return strings.NewReplacer("/", "_", ":", "_", "@", "_").Replace(s)
+}
+
+func loadRegistry(layout *oci.Layout, platform string) (*oci.Registry, error) {
+	parts := strings.SplitN(platform, "/", 2)
+	if len(parts) != 2 {
+		return nil, fmt.Errorf("invalid normalized platform %q", platform)
+	}
+	return oci.NewRegistry(layout, oci.PullOptions{
+		PlatformOS: parts[0], PlatformArchitecture: parts[1],
+		MaxBlobBytes: 2 << 30, MaxTotalBytes: 6 << 30,
+	})
+}
+
+func ensureImage(o opts, layout *oci.Layout, reg *oci.Registry, service *compose.Service, platform string) error {
+	cache := filepath.Join(o.data, "images", safeCacheKey(service.Image, platform)+".json")
+	var result oci.PullResult
+	if data, err := os.ReadFile(cache); err == nil && !o.pull {
+		if json.Unmarshal(data, &result) != nil {
+			result = oci.PullResult{}
+		}
+	}
+	if len(result.Layers) == 0 {
+		var err error
+		result, err = reg.Pull(context.Background(), service.Image)
+		if err != nil {
+			return fmt.Errorf("pull %s (%s): %w", service.Image, platform, err)
+		}
+		if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
+			return err
+		}
+		data, err := json.Marshal(result)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(cache, data, 0o600); err != nil {
+			return err
+		}
+	}
+	if _, err := runner.ReadImageConfig(layout, result.Config); err != nil {
+		return fmt.Errorf("read image config for %s: %w", service.Image, err)
+	}
+	rootfs := filepath.Join(o.data, "rootfs", safeCacheKey(service.Image, platform))
+	if err := runner.BuildRootfs(layout, result.Layers, rootfs); err != nil {
+		return fmt.Errorf("unpack image %s: %w", service.Image, err)
+	}
+	return nil
+}
+
+func cmdPull(o opts) error {
+	project, err := load(o)
+	if err != nil {
+		return err
+	}
+	order, err := project.Order()
+	if err != nil {
+		return err
+	}
+	layout, err := oci.OpenLayout(filepath.Join(o.data, "oci"))
+	if err != nil {
+		return err
+	}
+	fallback, err := normalizePlatform(o.arch)
+	if err != nil {
+		return err
+	}
+	var failures []string
+	for _, name := range order {
+		service := project.Services[name]
+		if service.ConfigOnly || service.Image == "" {
+			continue
+		}
+		platform, err := servicePlatform(service, fallback)
+		if err != nil {
+			failures = append(failures, name+": "+err.Error())
+			continue
+		}
+		registry, err := loadRegistry(layout, platform)
+		if err == nil {
+			err = ensureImage(o, layout, registry, service, platform)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "FAIL  %-18s %v\n", name, err)
+			failures = append(failures, name+": "+err.Error())
+			continue
+		}
+		fmt.Printf("PULLED %-18s %s [%s]\n", name, service.Image, platform)
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("%d image(s) could not be prepared: %s", len(failures), strings.Join(failures, " | "))
+	}
+	return nil
+}
+
+func cmdLogs(o opts) error {
+	state := stateDir(o)
+	if len(o.positional) > 0 {
+		for _, name := range o.positional {
+			path := filepath.Join(state, "logs", safeName(name)+".log")
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return fmt.Errorf("logs for service %q unavailable: %w", name, err)
+			}
+			_, _ = os.Stdout.Write(data)
+		}
+		return nil
+	}
+	entries, err := os.ReadDir(filepath.Join(state, "logs"))
+	if err != nil {
+		return fmt.Errorf("no service logs for project %q: %w", o.project, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() { continue }
+		data, readErr := os.ReadFile(filepath.Join(state, "logs", entry.Name()))
+		if readErr != nil { return readErr }
+		fmt.Fprintf(os.Stdout, "===== %s =====\n", entry.Name())
+		_, _ = os.Stdout.Write(data)
+	}
+	return nil
 }
 
 func startDetached(o opts) error {
@@ -440,30 +587,23 @@ func safeCacheKey(image, platform string) string {
 
 func prepare(o opts, layout *oci.Layout, reg *oci.Registry, prootBin string, feat runner.Features, s *compose.Service, platform, qemuX86 string) (svc.Spec, error) {
 	var spec svc.Spec
-	cache := filepath.Join(o.data, "images", safeCacheKey(s.Image, platform)+".json")
-	var res oci.PullResult
-	if b, err := os.ReadFile(cache); err == nil && !o.pull {
-		if json.Unmarshal(b, &res) != nil {
-			res = oci.PullResult{}
-		}
+	if err := ensureImage(o, layout, reg, s, platform); err != nil {
+		return spec, err
 	}
-	if len(res.Layers) == 0 {
-		var err error
-		if res, err = reg.Pull(context.Background(), s.Image); err != nil {
-			return spec, fmt.Errorf("pull %s: %w", s.Image, err)
-		}
-		_ = os.MkdirAll(filepath.Dir(cache), 0o755)
-		b, _ := json.Marshal(res)
-		_ = os.WriteFile(cache, b, 0o644)
+	cache := filepath.Join(o.data, "images", safeCacheKey(s.Image, platform)+".json")
+	data, err := os.ReadFile(cache)
+	if err != nil {
+		return spec, err
+	}
+	var res oci.PullResult
+	if err := json.Unmarshal(data, &res); err != nil {
+		return spec, fmt.Errorf("read cached image metadata: %w", err)
 	}
 	img, err := runner.ReadImageConfig(layout, res.Config)
 	if err != nil {
 		return spec, err
 	}
 	rf := filepath.Join(o.data, "rootfs", safeCacheKey(s.Image, platform))
-	if err := runner.BuildRootfs(layout, res.Layers, rf); err != nil {
-		return spec, err
-	}
 	argv, err := runner.Argv(img, s.Entrypoint, s.Command)
 	if err != nil {
 		return spec, err
