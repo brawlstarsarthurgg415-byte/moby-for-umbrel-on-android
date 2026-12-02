@@ -6,9 +6,9 @@ import "strings"
 type Tier string
 
 const (
-	Native  Tier = "NATIVE"  // PRoot rootfs, runs as a plain process
+	Native  Tier = "PROOT"   // Linux userspace via PRoot, shares the Android kernel
 	Adapt   Tier = "ADAPT"   // runs after automatic changes
-	Emulate Tier = "EMULATE" // needs the QEMU VM (real kernel) or qemu-user
+	Emulate Tier = "EMULATE" // requires userspace translation or a real guest kernel
 )
 
 type Verdict struct {
