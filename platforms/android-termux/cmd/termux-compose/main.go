@@ -22,6 +22,7 @@ import (
 	"github.com/moby/moby/v2/platforms/android-termux/oci"
 	"github.com/moby/moby/v2/platforms/android-termux/runner"
 	"github.com/moby/moby/v2/platforms/android-termux/svc"
+	"github.com/moby/moby/v2/platforms/android-termux/vmlab"
 )
 
 type multi []string
@@ -80,6 +81,8 @@ func main() {
 		err = cmdDown(o)
 	case "ps":
 		err = cmdPs(o)
+	case "vm-lab":
+		err = cmdVMLab(fs.Args(), o)
 	default:
 		usage()
 	}
@@ -90,7 +93,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: termux-compose [config|check|up|down|ps] -f compose.yml [-p name] [--data dir]")
+	fmt.Fprintln(os.Stderr, "usage: termux-compose [config|check|up|down|ps|vm-lab] -f compose.yml [-p name] [--data dir]")
 	os.Exit(2)
 }
 
@@ -173,6 +176,119 @@ func envMap() map[string]string {
 	return env
 }
 
+func newVMLab(o opts) (*vmlab.Lab, error) {
+	root := filepath.Join(o.data, "vm-lab")
+	return vmlab.New(vmlab.Config{Root: root, Home: os.Getenv("UMBREL_DATA_DIR")})
+}
+
+func projectNeedsVMLab(p *compose.Project) bool {
+	for _, service := range p.Services {
+		if !service.ConfigOnly && compose.Classify(service).Tier != compose.Native {
+			return true
+		}
+	}
+	return false
+}
+
+func vmLabEnvironment() map[string]string {
+	env := make(map[string]string)
+	for _, entry := range os.Environ() {
+		key, value, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "APP_") || key == "UMBREL_DATA_DIR" ||
+			key == "UMBREL_DOMAIN" || key == "DEVICE_HOSTNAME" {
+			env[key] = value
+		}
+	}
+	return env
+}
+
+func vmLabHostPort(spec string) (int, string, error) {
+	parts := strings.SplitN(spec, "/", 2)
+	protocol := "tcp"
+	if len(parts) == 2 {
+		protocol = strings.ToLower(parts[1])
+		if protocol != "tcp" {
+			return 0, protocol, fmt.Errorf("VM Lab currently publishes TCP ports only (got %s)", protocol)
+		}
+	}
+	fields := strings.Split(parts[0], ":")
+	host := fields[len(fields)-1]
+	if len(fields) >= 2 { host = fields[len(fields)-2] }
+	if host == "" || strings.Contains(host, "-") {
+		return 0, protocol, fmt.Errorf("VM Lab cannot forward Compose port range or automatic host port %q", spec)
+	}
+	port, err := strconv.Atoi(host)
+	if err != nil || port < 1024 || port > 65535 {
+		return 0, protocol, fmt.Errorf("VM Lab host port in %q must be between 1024 and 65535", spec)
+	}
+	return port, protocol, nil
+}
+
+func runVMLabCompose(o opts, p *compose.Project, action string) error {
+	lab, err := newVMLab(o)
+	if err != nil { return err }
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
+	defer cancel()
+	if action == "down" || action == "ps" {
+		status := lab.Status()
+		if status.PID == 0 || !status.Ready {
+			return fmt.Errorf("VM Lab is not running; use 'termux-compose vm-lab start' or start the app first")
+		}
+	} else {
+		if err := lab.Start(ctx); err != nil { return err }
+	}
+
+	if action == "up" {
+		for _, service := range p.Services {
+			if service.ConfigOnly { continue }
+			for _, spec := range service.Ports {
+				port, protocol, err := vmLabHostPort(spec)
+				if err != nil { return fmt.Errorf("service %s: %w", service.Name, err) }
+				if err := lab.AddForward(port, port, protocol); err != nil {
+					return fmt.Errorf("forward service %s port %s: %w", service.Name, spec, err)
+				}
+			}
+		}
+	}
+	projectDir, err := os.Getwd()
+	if err != nil { return err }
+	args := []string{action}
+	if action == "up" && o.detach { args = append(args, "-d") }
+	output, err := lab.RunCompose(ctx, projectDir, o.project, o.files, vmLabEnvironment(), args)
+	if len(output) > 0 { _, _ = os.Stdout.Write(output) }
+	if err != nil { return err }
+	_ = os.MkdirAll(stateDir(o), 0700)
+	_ = os.WriteFile(filepath.Join(stateDir(o), "vm-lab-project"), []byte("shared-vm-lab\n"), 0600)
+	return nil
+}
+
+func cmdVMLab(args []string, o opts) error {
+	if len(args) == 0 { return fmt.Errorf("usage: termux-compose vm-lab [status|start|stop]") }
+	lab, err := newVMLab(o)
+	if err != nil { return err }
+	switch args[0] {
+	case "status":
+		data, _ := json.MarshalIndent(lab.Status(), "", "  ")
+		fmt.Println(string(data))
+		return nil
+	case "start":
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
+		defer cancel()
+		if err := lab.Start(ctx); err != nil { return err }
+		data, _ := json.MarshalIndent(lab.Status(), "", "  ")
+		fmt.Println(string(data))
+		return nil
+	case "stop":
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		if err := lab.Stop(ctx); err != nil { return err }
+		fmt.Println("VM Lab stopped; persistent disk and app data were retained.")
+		return nil
+	default:
+		return fmt.Errorf("unknown VM Lab command %q (use status, start or stop)", args[0])
+	}
+}
+
 func cmdCheck(o opts) error {
 	p, err := load(o)
 	if err != nil {
@@ -229,6 +345,9 @@ func cmdUp(o opts) error {
 	order, err := p.Order()
 	if err != nil {
 		return err
+	}
+	if projectNeedsVMLab(p) {
+		return runVMLabCompose(o, p, "up")
 	}
 	sd := stateDir(o)
 	if err := os.MkdirAll(sd, 0o755); err != nil {
@@ -394,6 +513,13 @@ func prepare(o opts, layout *oci.Layout, reg *oci.Registry, prootBin string, fea
 }
 
 func cmdDown(o opts) error {
+	if p, err := load(o); err == nil && projectNeedsVMLab(p) {
+		return runVMLabCompose(o, p, "down")
+	}
+	if _, err := os.Stat(filepath.Join(stateDir(o), "vm-lab-project")); err == nil {
+		if p, loadErr := load(o); loadErr == nil { return runVMLabCompose(o, p, "down") }
+		return fmt.Errorf("VM Lab project is marked as installed, but its Compose files could not be loaded")
+	}
 	b, err := os.ReadFile(filepath.Join(stateDir(o), "engine.pid"))
 	if err != nil {
 		return fmt.Errorf("project %q is not running", o.project)
@@ -413,6 +539,13 @@ func cmdDown(o opts) error {
 }
 
 func cmdPs(o opts) error {
+	if p, err := load(o); err == nil && projectNeedsVMLab(p) {
+		return runVMLabCompose(o, p, "ps")
+	}
+	if _, err := os.Stat(filepath.Join(stateDir(o), "vm-lab-project")); err == nil {
+		if p, loadErr := load(o); loadErr == nil { return runVMLabCompose(o, p, "ps") }
+		return fmt.Errorf("VM Lab project is marked as installed, but its Compose files could not be loaded")
+	}
 	b, err := os.ReadFile(filepath.Join(stateDir(o), "state.json"))
 	if err != nil {
 		return fmt.Errorf("no state for project %q", o.project)

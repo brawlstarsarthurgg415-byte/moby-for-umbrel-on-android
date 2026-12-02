@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -73,6 +74,9 @@ type Lab struct {
 	started time.Time
 	forwards map[int]int
 	qmpPath string
+	pidPath string
+	startedPath string
+	lockPath string
 	serialPath string
 	seedServer *http.Server
 	dockerProxy http.Handler
@@ -82,16 +86,24 @@ func New(cfg Config) (*Lab, error) {
 	if cfg.Root == "" { return nil, errors.New("VM Lab root directory is required") }
 	root, err := filepath.Abs(cfg.Root)
 	if err != nil { return nil, err }
+	userHome, err := os.UserHomeDir()
+	if err != nil { return nil, err }
 	home := cfg.Home
-	if home == "" {
-		home, err = os.UserHomeDir()
-		if err != nil { return nil, err }
-	}
+	if home == "" { home = os.Getenv("UMBREL_DATA_DIR") }
+	if home == "" { home = filepath.Join(userHome, "umbrel-data") }
 	home, err = filepath.Abs(home)
 	if err != nil { return nil, err }
-	if strings.ContainsAny(home, ",\r\n") {
-		return nil, fmt.Errorf("Termux home path cannot contain commas or newlines: %q", home)
+	userHome, err = filepath.Abs(userHome)
+	if err != nil { return nil, err }
+	// Never export the whole Termux home into the guest. The VM Lab receives
+	// only Umbrel's managed data tree; SSH keys and unrelated Termux files stay private.
+	if home == string(filepath.Separator) || filepath.Clean(home) == filepath.Clean(userHome) {
+		return nil, errors.New("VM Lab share must be a dedicated Umbrel data directory, not the filesystem root or Termux home")
 	}
+	if strings.ContainsAny(home, ",\r\n\t ") {
+		return nil, fmt.Errorf("VM Lab data path cannot contain commas, whitespace or newlines: %q", home)
+	}
+	if err := os.MkdirAll(home, 0700); err != nil { return nil, fmt.Errorf("create Umbrel data share: %w", err) }
 	if cfg.QEMU == "" { cfg.QEMU = os.Getenv("UMBREL_QEMU_SYSTEM_AARCH64") }
 	if cfg.QEMU == "" { cfg.QEMU = "qemu-system-aarch64" }
 	if cfg.QEMUImg == "" { cfg.QEMUImg = os.Getenv("UMBREL_QEMU_IMG") }
@@ -124,8 +136,66 @@ func New(cfg Config) (*Lab, error) {
 		forwards: make(map[int]int),
 		dockerProxy: proxy,
 		qmpPath: filepath.Join(root, "runtime", "qmp.sock"),
+		pidPath: filepath.Join(root, "runtime", "qemu.pid"),
+		startedPath: filepath.Join(root, "runtime", "started-at"),
+		lockPath: filepath.Join(root, "runtime", "vm-lab.lock"),
 		serialPath: filepath.Join(root, "logs", "guest-serial.log"),
 	}, nil
+}
+
+func (l *Lab) withProcessLock() (func(), error) {
+	file, err := os.OpenFile(l.lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil { return nil, err }
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("lock VM Lab lifecycle: %w", err)
+	}
+	return func() { _ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN); _ = file.Close() }, nil
+}
+func (l *Lab) readPID() int {
+	data, err := os.ReadFile(l.pidPath); if err != nil { return 0 }
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 1 { return 0 }; return pid
+}
+func (l *Lab) guestProcessAlive(pid int) bool {
+	if pid <= 1 || syscall.Kill(pid, 0) != nil { return false }
+	commandLine, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	if err == nil && !strings.Contains(string(commandLine), l.qmpPath) { return false }
+	return true
+}
+func (l *Lab) writePID(pid int) error {
+	if pid <= 1 { return errors.New("invalid QEMU process id") }
+	tmp := l.pidPath+".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.Itoa(pid)+"\n"), 0600); err != nil { return err }
+	if err := os.Rename(tmp, l.pidPath); err != nil { _ = os.Remove(tmp); return err }
+	started := time.Now().UTC().Format(time.RFC3339Nano)
+	if err := os.WriteFile(l.startedPath+".tmp", []byte(started+"\n"), 0600); err != nil { return err }
+	if err := os.Rename(l.startedPath+".tmp", l.startedPath); err != nil { _ = os.Remove(l.startedPath+".tmp"); return err }
+	return nil
+}
+func (l *Lab) clearPID(pid int) {
+	if pid > 1 && l.readPID() != pid { return }
+	_ = os.Remove(l.pidPath); _ = os.Remove(l.startedPath)
+}
+func (l *Lab) readStartedAt() time.Time {
+	data, err := os.ReadFile(l.startedPath); if err != nil { return time.Time{} }
+	value, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(data)))
+	if err != nil { return time.Time{} }; return value
+}
+func (l *Lab) waitGuestExit(ctx context.Context, pid int, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout); defer timer.Stop()
+	ticker := time.NewTicker(200*time.Millisecond); defer ticker.Stop()
+	for l.guestProcessAlive(pid) {
+		select { case <-ctx.Done(): return false; case <-timer.C: return false; case <-ticker.C: }
+	}
+	return true
+}
+func (l *Lab) dockerAPIReady() bool {
+	client := &http.Client{Timeout: 1500*time.Millisecond}
+	response, err := client.Get("http://"+dockerGuestAddr+"/_ping")
+	if err != nil { return false }; defer response.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(response.Body,32))
+	return response.StatusCode == http.StatusOK && strings.TrimSpace(string(body)) == "OK"
 }
 
 func (l *Lab) imagePaths() (string, string) {
@@ -262,9 +332,9 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"    permissions: \"0644\"",
 		"    append: true",
 		"    content: |",
-		"      termuxhome /mnt/termuxhome 9p trans=virtio,version=9p2000.L,cache=loose,nofail,_netdev 0 0",
+		"      termuxhome " + l.cfg.Home + " 9p trans=virtio,version=9p2000.L,cache=loose,nofail,_netdev 0 0",
 		"runcmd:",
-		"  - [mkdir, -p, /mnt/termuxhome]",
+		"  - [mkdir, -p, " + l.cfg.Home + "],
 		"  - [mount, -a]",
 		"  - [mkdir, -p, /usr/libexec/docker/cli-plugins]",
 		"  - [ln, -sf, /usr/bin/docker-compose, /usr/libexec/docker/cli-plugins/docker-compose]",
@@ -367,18 +437,26 @@ func (l *Lab) qemuArguments(code, vars, overlay, seedURL string) []string {
 
 func (l *Lab) Start(ctx context.Context) error {
 	l.mu.Lock()
-	if l.ready { l.mu.Unlock(); return nil }
 	if l.starting { l.mu.Unlock(); return errors.New("VM Lab is already starting") }
-	l.starting = true
-	l.lastErr = nil
-	l.mu.Unlock()
-
+	l.starting = true; l.lastErr = nil; l.mu.Unlock()
+	release, lockErr := l.withProcessLock()
+	if lockErr != nil {
+		l.mu.Lock(); l.starting=false; l.lastErr=lockErr; l.mu.Unlock(); return lockErr
+	}
+	defer release()
+	pid := l.readPID()
+	if pid > 1 && l.guestProcessAlive(pid) {
+		l.mu.Lock(); l.started=l.readStartedAt(); l.mu.Unlock()
+		err := l.waitDockerReady(ctx)
+		l.mu.Lock(); l.starting=false
+		if err != nil { l.lastErr=err; l.ready=false } else { l.lastErr=nil; l.ready=true }
+		l.mu.Unlock(); return err
+	}
+	if pid > 1 { l.clearPID(pid) }
 	err := l.startGuest(ctx)
-	l.mu.Lock()
-	l.starting = false
-	if err != nil { l.lastErr = err; l.ready = false }
-	l.mu.Unlock()
-	return err
+	l.mu.Lock(); l.starting=false
+	if err != nil { l.lastErr=err; l.ready=false }
+	l.mu.Unlock(); return err
 }
 
 func (l *Lab) startGuest(ctx context.Context) error {
@@ -417,21 +495,16 @@ func (l *Lab) startGuest(ctx context.Context) error {
 		_ = serial.Close()
 		return fmt.Errorf("start shared ARM64 VM Lab guest: %w", err)
 	}
-	l.mu.Lock()
-	l.cmd = cmd
-	l.done = make(chan struct{})
-	l.started = time.Now()
-	l.mu.Unlock()
-
+	if err := l.writePID(cmd.Process.Pid); err != nil {
+		_ = cmd.Process.Kill(); _ = cmd.Wait(); _ = serial.Close()
+		return fmt.Errorf("persist VM Lab QEMU process id: %w", err)
+	}
+	l.mu.Lock(); l.cmd=cmd; l.done=make(chan struct{}); l.started=time.Now(); l.mu.Unlock()
 	go func() {
-		waitErr := cmd.Wait()
-		_ = serial.Close()
-		l.mu.Lock()
-		l.cmd = nil
-		l.ready = false
-		if waitErr != nil && l.lastErr == nil { l.lastErr = fmt.Errorf("QEMU VM Lab guest exited: %w", waitErr) }
-		if l.done != nil { close(l.done); l.done = nil }
-		l.mu.Unlock()
+		waitErr := cmd.Wait(); _ = serial.Close(); l.clearPID(cmd.Process.Pid)
+		l.mu.Lock(); l.cmd=nil; l.ready=false
+		if waitErr != nil && l.lastErr == nil { l.lastErr=fmt.Errorf("QEMU VM Lab guest exited: %w",waitErr) }
+		if l.done != nil { close(l.done); l.done=nil }; l.mu.Unlock()
 	}()
 
 	l.cfg.Logger.Printf("started one persistent ARM64 guest (TCG, %d vCPU, %d MiB RAM); provisioning Docker and Compose", l.cfg.CPUs, l.cfg.RAMMiB)
@@ -465,26 +538,17 @@ func copyFile(source, destination string) error {
 }
 
 func (l *Lab) waitDockerReady(ctx context.Context) error {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	client := &http.Client{Timeout: 2 * time.Second}
+	ticker := time.NewTicker(2*time.Second); defer ticker.Stop()
 	for {
-		request, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+dockerGuestAddr+"/_ping", nil)
-		response, err := client.Do(request)
-		if err == nil {
-			body, _ := io.ReadAll(io.LimitReader(response.Body, 128))
-			response.Body.Close()
-			if response.StatusCode == http.StatusOK && strings.TrimSpace(string(body)) == "OK" {
-				if tcpReady("127.0.0.1:2222", time.Second) { return nil }
-			}
+		if l.dockerAPIReady() && tcpReady("127.0.0.1:2222",time.Second) { return nil }
+		pid := l.readPID()
+		if pid <= 1 || !l.guestProcessAlive(pid) {
+			return errors.New("QEMU VM Lab guest exited before Docker became ready; inspect guest-serial.log")
 		}
-		l.mu.RLock()
-		cmd, done := l.cmd, l.done
-		l.mu.RUnlock()
-		if cmd == nil || done == nil { return errors.New("QEMU VM Lab guest exited before Docker became ready; inspect guest-serial.log") }
+		l.mu.RLock(); done:=l.done; l.mu.RUnlock()
 		select {
-		case <-ctx.Done(): return fmt.Errorf("VM Lab guest did not finish cloud-init and start Docker: %w", ctx.Err())
-		case <-done: return errors.New("QEMU VM Lab guest exited before Docker became ready; inspect guest-serial.log")
+		case <-ctx.Done(): return fmt.Errorf("VM Lab guest did not finish cloud-init and start Docker: %w",ctx.Err())
+		case <-done: if !l.guestProcessAlive(pid) { return errors.New("QEMU VM Lab guest exited before Docker became ready; inspect guest-serial.log") }
 		case <-ticker.C:
 		}
 	}
@@ -498,45 +562,109 @@ func tcpReady(address string, timeout time.Duration) bool {
 }
 
 func (l *Lab) Ready() bool {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	return l.ready
+	pid:=l.readPID()
+	return l.guestProcessAlive(pid) && l.dockerAPIReady()
 }
 
 func (l *Lab) Status() Status {
 	l.mu.RLock()
-	defer l.mu.RUnlock()
 	status := Status{
-		Ready: l.ready, Starting: l.starting,
-		Backend: "QEMU ARM64 guest + Docker Engine",
-		Guest: "Debian 13 ARM64",
-		DockerAPI: "127.0.0.1:2376 (guest) via 127.0.0.1:2375 (host proxy)",
-		SSH: "127.0.0.1:2222",
-		HomeShare: l.cfg.Home + " -> /mnt/termuxhome",
-		StartedAt: l.started,
+		Starting:l.starting, Backend:"QEMU ARM64 guest + Docker Engine",
+		Guest:"Debian 13 ARM64",
+		DockerAPI:"127.0.0.1:2376 (guest) via 127.0.0.1:2375 (host proxy)",
+		SSH:"127.0.0.1:2222", HomeShare:l.cfg.Home+" -> "+l.cfg.Home,
+		StartedAt:l.started,
 	}
-	if l.cmd != nil && l.cmd.Process != nil { status.PID = l.cmd.Process.Pid }
-	if l.lastErr != nil { status.LastError = l.lastErr.Error() }
+	if l.lastErr!=nil { status.LastError=l.lastErr.Error() }
+	l.mu.RUnlock()
+	if status.StartedAt.IsZero() { status.StartedAt=l.readStartedAt() }
+	pid:=l.readPID()
+	if l.guestProcessAlive(pid) { status.PID=pid; status.Ready=l.dockerAPIReady() }
 	return status
 }
 
 func (l *Lab) Stop(ctx context.Context) error {
-	l.mu.RLock()
-	cmd, done := l.cmd, l.done
-	l.mu.RUnlock()
-	if cmd == nil || done == nil { return nil }
-	_ = l.qmpCommand("system_powerdown", nil)
-	select {
-	case <-done: return nil
-	case <-ctx.Done():
-		_ = cmd.Process.Kill()
-		select { case <-done: case <-time.After(2 * time.Second): }
-		return ctx.Err()
-	case <-time.After(30 * time.Second):
-		_ = cmd.Process.Kill()
-		select { case <-done: case <-time.After(2 * time.Second): }
-		return errors.New("VM Lab guest required a forced stop; persistent disk was retained")
+	release,err:=l.withProcessLock(); if err!=nil{return err}; defer release()
+	pid:=l.readPID()
+	if pid<=1 || !l.guestProcessAlive(pid) {
+		if pid>1 {l.clearPID(pid)}
+		l.mu.Lock();l.ready=false;l.mu.Unlock();return nil
 	}
+	// Keep the PID record and persistent disk until the kernel confirms exit.
+	_ = l.qmpCommand("system_powerdown",nil)
+	if l.waitGuestExit(ctx,pid,30*time.Second) {
+		l.clearPID(pid);l.mu.Lock();l.ready=false;l.mu.Unlock();return nil
+	}
+	if ctx.Err()!=nil{return ctx.Err()}
+	_ = syscall.Kill(pid,syscall.SIGTERM)
+	if l.waitGuestExit(ctx,pid,5*time.Second) {
+		l.clearPID(pid);l.mu.Lock();l.ready=false;l.mu.Unlock();return nil
+	}
+	if ctx.Err()!=nil{return ctx.Err()}
+	_ = syscall.Kill(pid,syscall.SIGKILL)
+	if l.waitGuestExit(ctx,pid,5*time.Second) {
+		l.clearPID(pid);l.mu.Lock();l.ready=false;l.mu.Unlock();return nil
+	}
+	return errors.New("VM Lab guest did not exit after QMP, SIGTERM and SIGKILL; PID record and persistent disk were retained")
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+}
+
+func pathInside(root,path string) bool {
+	relative,err:=filepath.Rel(root,path)
+	return err==nil && relative!="." && relative!=".." &&
+		!strings.HasPrefix(relative,".."+string(filepath.Separator)) && !filepath.IsAbs(relative)
+}
+
+// RunCompose invokes the actual docker-compose binary inside the persistent
+// Debian guest. Project files must reside inside the Umbrel-only 9p share.
+func (l *Lab) RunCompose(ctx context.Context, projectDir, projectName string, files []string, environment map[string]string, command []string) ([]byte,error) {
+	if !l.Ready(){return nil,errors.New("VM Lab Docker guest is not ready")}
+	if projectName==""{return nil,errors.New("Compose project name is required")}
+	for _,r:=range projectName {
+		if !(r>='a'&&r<='z'||r>='A'&&r<='Z'||r>='0'&&r<='9'||r=='_'||r=='-'){return nil,fmt.Errorf("invalid Compose project name %q",projectName)}
+	}
+	if len(files)==0{return nil,errors.New("at least one Compose file is required")}
+	if len(command)==0{return nil,errors.New("Compose command is required")}
+	switch command[0]{case "up","down","ps","logs","pull","config":default:return nil,fmt.Errorf("unsupported VM Lab Compose command %q",command[0])}
+
+	share,err:=filepath.EvalSymlinks(l.cfg.Home);if err!=nil{return nil,fmt.Errorf("resolve VM Lab share: %w",err)}
+	dir,err:=filepath.Abs(projectDir);if err!=nil{return nil,err}
+	dir,err=filepath.EvalSymlinks(dir);if err!=nil{return nil,err}
+	if filepath.Clean(share)!=filepath.Clean(dir)&&!pathInside(share,dir){return nil,fmt.Errorf("Compose project directory %q is outside the VM Lab Umbrel data share",dir)}
+	resolved:=make([]string,0,len(files))
+	for _,file:=range files{
+		if !filepath.IsAbs(file){file=filepath.Join(dir,file)}
+		file,err=filepath.Abs(file);if err!=nil{return nil,err}
+		file,err=filepath.EvalSymlinks(file);if err!=nil{return nil,fmt.Errorf("resolve Compose file: %w",err)}
+		if !pathInside(share,file){return nil,fmt.Errorf("Compose file %q is outside the VM Lab Umbrel data share",file)}
+		resolved=append(resolved,file)
+	}
+	var script strings.Builder
+	script.WriteString("set -eu\ncd "+shellQuote(dir)+"\n")
+	for key,value:=range environment{
+		if key==""{return nil,errors.New("empty environment variable name")}
+		for _,r:=range key{if !(r>='a'&&r<='z'||r>='A'&&r<='Z'||r>='0'&&r<='9'||r=='_'){return nil,fmt.Errorf("invalid environment variable name %q",key)}}
+		script.WriteString("export "+key+"="+shellQuote(value)+"\n")
+	}
+	script.WriteString("exec docker-compose --project-name "+shellQuote(projectName))
+	for _,file:=range resolved{script.WriteString(" --file "+shellQuote(file))}
+	for _,arg:=range command{
+		if strings.ContainsAny(arg,"\r\n\x00"){return nil,errors.New("invalid newline or NUL in Compose argument")}
+		script.WriteString(" "+shellQuote(arg))
+	}
+	script.WriteString("\n")
+	privateKey:=filepath.Join(l.cfg.Root,"ssh","id_ed25519")
+	ssh:=exec.CommandContext(ctx,"ssh","-i",privateKey,"-p","2222",
+		"-o","IdentitiesOnly=yes","-o","StrictHostKeyChecking=no",
+		"-o","UserKnownHostsFile=/dev/null","-o","BatchMode=yes",
+		"-o","ConnectTimeout=10","umbrel@127.0.0.1","sh","-s")
+	ssh.Stdin=strings.NewReader(script.String())
+	output,err:=ssh.CombinedOutput()
+	if err!=nil{return output,fmt.Errorf("VM Lab docker-compose %s failed: %w: %s",command[0],err,strings.TrimSpace(string(output)))}
+	return output,nil
 }
 
 func (l *Lab) qmpCommand(execute string, arguments map[string]any) error {
