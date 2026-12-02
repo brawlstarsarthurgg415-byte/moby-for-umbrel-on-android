@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"go.yaml.in/yaml/v3"
+
 	"github.com/moby/moby/v2/platforms/android-termux/compose"
 	"github.com/moby/moby/v2/platforms/android-termux/oci"
 	"github.com/moby/moby/v2/platforms/android-termux/runner"
@@ -37,10 +39,13 @@ type opts struct {
 	pull     bool
 	images   bool
 	envFile  string
+	format   string
+	tailLines int
 	profiles multi
 	detach bool
 	foreground bool
 	rawArgs []string
+	positional []string
 }
 
 func main() {
@@ -60,24 +65,34 @@ func main() {
 	// accepted for compatibility with `docker compose up` as used by Umbrel
 	fs.Var(&o.profiles, "profile", "ignored (accepted for compatibility)")
 	fs.StringVar(&o.envFile, "env-file", "", "ignored (accepted for compatibility)")
+	fs.StringVar(&o.format, "format", "yaml", "config output format: yaml or json")
+	fs.IntVar(&o.tailLines, "tail", 500, "logs: maximum lines per service")
 	fs.BoolVar(&o.images, "images", false, "config: list images only")
 	fs.BoolVar(&o.detach, "detach", false, "run services in the background and return")
 	fs.BoolVar(&o.detach, "d", false, "run services in the background and return")
 	fs.BoolVar(&o.foreground, "foreground", false, "internal: run detached supervisor in foreground")
-	fs.Bool("build", false, "ignored")
-	fs.Bool("remove-orphans", false, "ignored")
+	fs.Bool("build", false, "accepted; image builds are not implemented")
+	fs.Bool("remove-orphans", false, "accepted for compatibility")
+	fs.Bool("force", false, "accepted for compose rm compatibility")
+	fs.Bool("stop", false, "accepted for compose rm compatibility")
+	fs.Bool("quiet", false, "accepted for pull compatibility")
 	_ = fs.Parse(args)
 	o.rawArgs = append([]string(nil), os.Args[1:]...)
+	o.positional = append([]string(nil), fs.Args()...)
 	var err error
 	switch cmd {
 	case "config":
 		err = cmdConfig(o)
 	case "check":
 		err = cmdCheck(o)
+	case "pull":
+		err = cmdPull(o)
 	case "up":
 		err = cmdUp(o)
-	case "down":
+	case "down", "rm":
 		err = cmdDown(o)
+	case "logs":
+		err = cmdLogs(o)
 	case "ps":
 		err = cmdPs(o)
 	default:
@@ -160,8 +175,24 @@ func cmdConfig(o opts) error {
 	if err != nil {
 		return err
 	}
-	_, err = os.Stdout.Write(out)
-	return err
+	switch strings.ToLower(o.format) {
+	case "", "yaml", "yml":
+		_, err = os.Stdout.Write(out)
+		return err
+	case "json":
+		var value any
+		if err := yaml.Unmarshal(out, &value); err != nil {
+			return fmt.Errorf("decode rendered Compose YAML: %w", err)
+		}
+		encoded, err := json.MarshalIndent(value, "", "  ")
+		if err != nil {
+			return fmt.Errorf("encode rendered Compose JSON: %w", err)
+		}
+		_, err = fmt.Fprintln(os.Stdout, string(encoded))
+		return err
+	default:
+		return fmt.Errorf("unsupported config format %q (use yaml or json)", o.format)
+	}
 }
 
 func envMap() map[string]string {
@@ -189,8 +220,36 @@ func cmdCheck(o opts) error {
 			continue
 		}
 		v := compose.Classify(s)
-		fmt.Printf("%-20s %-8s %s\n", n, v.Tier, strings.Join(v.Reasons, "; "))
-		fmt.Printf("%-20s image=%s\n", "", s.Image)
+		platform, platformErr := servicePlatform(s, "linux/arm64")
+		if platformErr != nil {
+			fmt.Printf("%-20s BLOCKED   %s\n", n, platformErr)
+			continue
+		}
+		qemuReady := false
+		if platform == "linux/amd64" {
+			_, qemuErr := exec.LookPath("qemu-x86_64")
+			qemuReady = qemuErr == nil
+		}
+		reason := strings.Join(v.Reasons, "; ")
+		tier := "PROOT"
+		if platform == "linux/amd64" {
+			if qemuReady {
+				tier = "QEMU-USER"
+				reason = strings.TrimSpace(reason + "; QEMU user-mode translates userspace only; the Android kernel is still shared")
+			} else {
+				tier = "BLOCKED"
+				reason = strings.TrimSpace(reason + "; install qemu-user-x86-64 for this userspace architecture")
+			}
+		}
+		if required := kernelRequirement(s); required != "" {
+			tier = "VM-LAB"
+			reason = required
+		} else if blocked := unsupportedForPlatform(s, v, platform, qemuReady); blocked != "" {
+			tier = "BLOCKED"
+			reason = blocked
+		}
+		fmt.Printf("%-20s %-10s %s\n", n, tier, reason)
+		fmt.Printf("%-20s image=%s platform=%s\n", "", s.Image, platform)
 	}
 	return nil
 }
@@ -199,6 +258,142 @@ func stateDir(o opts) string { return filepath.Join(o.data, "projects", o.projec
 
 func safeName(s string) string {
 	return strings.NewReplacer("/", "_", ":", "_", "@", "_").Replace(s)
+}
+
+func loadRegistry(layout *oci.Layout, platform string) (*oci.Registry, error) {
+	parts := strings.SplitN(platform, "/", 2)
+	if len(parts) != 2 {
+		return nil, fmt.Errorf("invalid normalized platform %q", platform)
+	}
+	return oci.NewRegistry(layout, oci.PullOptions{
+		PlatformOS: parts[0], PlatformArchitecture: parts[1],
+		MaxBlobBytes: 2 << 30, MaxTotalBytes: 6 << 30,
+	})
+}
+
+func ensureImage(o opts, layout *oci.Layout, reg *oci.Registry, service *compose.Service, platform string) error {
+	cache := filepath.Join(o.data, "images", safeCacheKey(service.Image, platform)+".json")
+	var result oci.PullResult
+	if data, err := os.ReadFile(cache); err == nil && !o.pull {
+		if json.Unmarshal(data, &result) != nil {
+			result = oci.PullResult{}
+		}
+	}
+	if len(result.Layers) == 0 {
+		var err error
+		result, err = reg.Pull(context.Background(), service.Image)
+		if err != nil {
+			return fmt.Errorf("pull %s (%s): %w", service.Image, platform, err)
+		}
+		if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
+			return err
+		}
+		data, err := json.Marshal(result)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(cache, data, 0o600); err != nil {
+			return err
+		}
+	}
+	if _, err := runner.ReadImageConfig(layout, result.Config); err != nil {
+		return fmt.Errorf("read image config for %s: %w", service.Image, err)
+	}
+	rootfs := filepath.Join(o.data, "rootfs", safeCacheKey(service.Image, platform))
+	if err := runner.BuildRootfs(layout, result.Layers, rootfs); err != nil {
+		return fmt.Errorf("unpack image %s: %w", service.Image, err)
+	}
+	return nil
+}
+
+func cmdPull(o opts) error {
+	project, err := load(o)
+	if err != nil {
+		return err
+	}
+	order, err := project.Order()
+	if err != nil {
+		return err
+	}
+	layout, err := oci.OpenLayout(filepath.Join(o.data, "oci"))
+	if err != nil {
+		return err
+	}
+	fallback, err := normalizePlatform(o.arch)
+	if err != nil {
+		return err
+	}
+	var failures []string
+	for _, name := range order {
+		service := project.Services[name]
+		if service.ConfigOnly || service.Image == "" {
+			continue
+		}
+		platform, err := servicePlatform(service, fallback)
+		if err != nil {
+			failures = append(failures, name+": "+err.Error())
+			continue
+		}
+		registry, err := loadRegistry(layout, platform)
+		if err == nil {
+			err = ensureImage(o, layout, registry, service, platform)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "FAIL  %-18s %v\n", name, err)
+			failures = append(failures, name+": "+err.Error())
+			continue
+		}
+		fmt.Printf("PULLED %-18s %s [%s]\n", name, service.Image, platform)
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("%d image(s) could not be prepared: %s", len(failures), strings.Join(failures, " | "))
+	}
+	return nil
+}
+
+func tailLog(data []byte, limit int) []byte {
+	if limit <= 0 {
+		return data
+	}
+	lines := strings.Split(string(data), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) > limit {
+		lines = lines[len(lines)-limit:]
+	}
+	return []byte(strings.Join(lines, "\n") + "\n")
+}
+
+func cmdLogs(o opts) error {
+	state := stateDir(o)
+	if len(o.positional) > 0 {
+		for _, name := range o.positional {
+			path := filepath.Join(state, "logs", safeName(name)+".log")
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return fmt.Errorf("logs for service %q unavailable: %w", name, err)
+			}
+			_, _ = os.Stdout.Write(tailLog(data, o.tailLines))
+		}
+		return nil
+	}
+	entries, err := os.ReadDir(filepath.Join(state, "logs"))
+	if err != nil {
+		return fmt.Errorf("no service logs for project %q: %w", o.project, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		data, readErr := os.ReadFile(filepath.Join(state, "logs", entry.Name()))
+		if readErr != nil {
+			return readErr
+		}
+		fmt.Fprintf(os.Stdout, "===== %s =====\n", entry.Name())
+		_, _ = os.Stdout.Write(tailLog(data, o.tailLines))
+	}
+	return nil
 }
 
 func startDetached(o opts) error {
@@ -251,12 +446,13 @@ func cmdUp(o opts) error {
 	if err != nil {
 		return err
 	}
-	parts := strings.SplitN(o.arch, "/", 2)
-	if len(parts) != 2 {
-		return fmt.Errorf("platform must be OS/ARCH")
+	// QEMU user-mode is a narrow fallback for foreign-architecture
+	// userspace. It cannot satisfy kernel, device, namespace or cgroup needs.
+	qemuX86, qemuErr := exec.LookPath("qemu-x86_64")
+	if qemuErr != nil {
+		qemuX86 = ""
 	}
-	reg, err := oci.NewRegistry(layout, oci.PullOptions{PlatformOS: parts[0], PlatformArchitecture: parts[1],
-		MaxBlobBytes: 2 << 30, MaxTotalBytes: 6 << 30})
+	defaultPlatform, err := normalizePlatform(o.arch)
 	if err != nil {
 		return err
 	}
@@ -269,18 +465,33 @@ func cmdUp(o opts) error {
 			continue
 		}
 		v := compose.Classify(s)
-		if skip := unsupported(s, v); skip != "" {
+		platform, platformErr := servicePlatform(s, defaultPlatform)
+		if platformErr != nil {
+			fmt.Printf("BLOCK %-18s %v\n", name, platformErr)
+			blocked = append(blocked, name+": "+platformErr.Error())
+			continue
+		}
+		if skip := unsupportedForPlatform(s, v, platform, qemuX86 != ""); skip != "" {
 			fmt.Printf("BLOCK %-18s %s\n", name, skip)
 			blocked = append(blocked, name+": "+skip)
 			continue
 		}
-		spec, err := prepare(o, layout, reg, prootBin, feat, s)
+		parts := strings.SplitN(platform, "/", 2)
+		reg, registryErr := oci.NewRegistry(layout, oci.PullOptions{
+			PlatformOS: parts[0], PlatformArchitecture: parts[1],
+			MaxBlobBytes: 2 << 30, MaxTotalBytes: 6 << 30,
+		})
+		if registryErr != nil {
+			blocked = append(blocked, name+": registry platform: "+registryErr.Error())
+			continue
+		}
+		spec, err := prepare(o, layout, reg, prootBin, feat, s, platform, qemuX86)
 		if err != nil {
 			fmt.Printf("FAIL  %-18s %v\n", name, err)
 			blocked = append(blocked, name+": "+err.Error())
 			continue
 		}
-		fmt.Printf("START %-18s %s [%s]\n", name, s.Image, v.Tier)
+		fmt.Printf("START %-18s %s [%s]\n", name, s.Image, executionTier(s, platform))
 		for _, r := range v.Reasons {
 			fmt.Printf("      note: %s\n", r)
 		}
@@ -318,43 +529,117 @@ func cmdUp(o opts) error {
 	}
 }
 
-// unsupported returns why a service is refused right now ("" = can run).
-func unsupported(s *compose.Service, v compose.Verdict) string {
-	// Only the NATIVE tier is currently implemented end-to-end. ADAPT and
-	// EMULATE describe future work; silently running them would ignore Compose
-	// semantics such as port publishing, user IDs, capabilities or devices.
-	if v.Tier != compose.Native {
-		return "NOT SUPPORTED YET (requires an Android adaptation or real VM): " + strings.Join(v.Reasons, "; ")
+// normalizePlatform accepts the Docker OS/architecture spelling and
+// rejects unsupported architectures before registry downloads begin.
+func normalizePlatform(value string) (string, error) {
+	value = strings.ToLower(strings.TrimSpace(value))
+	parts := strings.Split(value, "/")
+	if len(parts) < 2 || parts[0] != "linux" {
+		return "", fmt.Errorf("unsupported image platform %q (expected linux/arm64 or linux/amd64)", value)
+	}
+	arch := parts[1]
+	switch arch {
+	case "aarch64":
+		arch = "arm64"
+	case "x86_64":
+		arch = "amd64"
+	}
+	if arch != "arm64" && arch != "amd64" {
+		return "", fmt.Errorf("unsupported image architecture %q (supported: arm64, amd64)", parts[1])
+	}
+	return "linux/" + arch, nil
+}
+
+func servicePlatform(s *compose.Service, fallback string) (string, error) {
+	requested := strings.TrimSpace(s.Platform)
+	if requested == "" {
+		requested = fallback
+	}
+	return normalizePlatform(requested)
+}
+
+func executionTier(s *compose.Service, platform string) string {
+	if kernelRequirement(s) != "" {
+		return "VM-LAB"
+	}
+	if platform == "linux/amd64" {
+		return "QEMU-USER"
+	}
+	return "PROOT"
+}
+
+func kernelRequirement(s *compose.Service) string {
+	if s.Privileged {
+		return "privileged service needs a real guest kernel; VM Lab is not enabled yet"
+	}
+	if len(s.Devices) > 0 {
+		return "host device access needs a real guest kernel; VM Lab is not enabled yet"
+	}
+	for _, volume := range s.Volumes {
+		if strings.Contains(volume, "docker.sock") {
+			return "Docker socket access needs an Engine inside VM Lab; not enabled yet"
+		}
 	}
 	return ""
 }
 
-func prepare(o opts, layout *oci.Layout, reg *oci.Registry, prootBin string, feat runner.Features, s *compose.Service) (svc.Spec, error) {
-	var spec svc.Spec
-	cache := filepath.Join(o.data, "images", safeName(s.Image)+".json")
-	var res oci.PullResult
-	if b, err := os.ReadFile(cache); err == nil && !o.pull {
-		if json.Unmarshal(b, &res) != nil {
-			res = oci.PullResult{}
-		}
+func unsupportedForPlatform(s *compose.Service, v compose.Verdict, platform string, qemuX86Available bool) string {
+	if required := kernelRequirement(s); required != "" {
+		return required
 	}
-	if len(res.Layers) == 0 {
-		var err error
-		if res, err = reg.Pull(context.Background(), s.Image); err != nil {
-			return spec, fmt.Errorf("pull %s: %w", s.Image, err)
-		}
-		_ = os.MkdirAll(filepath.Dir(cache), 0o755)
-		b, _ := json.Marshal(res)
-		_ = os.WriteFile(cache, b, 0o644)
+	if s.Build {
+		return "Compose build is not implemented; publish an OCI image first"
+	}
+	if len(s.Unsupported) > 0 {
+		return "unsupported Compose keys: " + strings.Join(s.Unsupported, ", ")
+	}
+	if s.NetworkMode != "" && s.NetworkMode != "default" {
+		return "network_mode " + s.NetworkMode + " needs a real networking adapter"
+	}
+	if len(s.Ports) > 0 {
+		return "Compose port publishing is not implemented by the unrooted Termux runner"
+	}
+	if s.User != "" {
+		return "container user switching is not implemented; execution uses the Termux app UID"
+	}
+	if len(s.CapAdd) > 0 {
+		return "cap_add cannot be granted by the Android app sandbox"
+	}
+	if platform == "linux/amd64" && !qemuX86Available {
+		return "linux/amd64 image needs qemu-x86_64; install qemu-user-x86-64"
+	}
+	if platform == "linux/arm64" && v.Tier == compose.Emulate {
+		return "this ARM64 service requires kernel emulation, which is not available in PRoot"
+	}
+	if v.Tier == compose.Adapt {
+		return "service requires an adaptation not implemented by this runtime: " + strings.Join(v.Reasons, "; ")
+	}
+	return ""
+}
+
+func safeCacheKey(image, platform string) string {
+	return safeName(image) + "_" + strings.ReplaceAll(platform, "/", "_")
+}
+
+func prepare(o opts, layout *oci.Layout, reg *oci.Registry, prootBin string, feat runner.Features, s *compose.Service, platform, qemuX86 string) (svc.Spec, error) {
+	var spec svc.Spec
+	if err := ensureImage(o, layout, reg, s, platform); err != nil {
+		return spec, err
+	}
+	cache := filepath.Join(o.data, "images", safeCacheKey(s.Image, platform)+".json")
+	data, err := os.ReadFile(cache)
+	if err != nil {
+		return spec, err
+	}
+	var res oci.PullResult
+	if err := json.Unmarshal(data, &res); err != nil {
+		return spec, fmt.Errorf("read cached image metadata: %w", err)
 	}
 	img, err := runner.ReadImageConfig(layout, res.Config)
 	if err != nil {
 		return spec, err
 	}
-	rf := filepath.Join(o.data, "rootfs", safeName(s.Image))
-	if err := runner.BuildRootfs(layout, res.Layers, rf); err != nil {
-		return spec, err
-	}
+	rf := filepath.Join(o.data, "rootfs", safeCacheKey(s.Image, platform))
 	argv, err := runner.Argv(img, s.Entrypoint, s.Command)
 	if err != nil {
 		return spec, err
@@ -376,8 +661,11 @@ func prepare(o opts, layout *oci.Layout, reg *oci.Registry, prootBin string, fea
 		user = img.User
 	}
 	qemu := ""
-	if strings.Contains(s.Platform, "amd64") || strings.Contains(s.Platform, "x86") {
-		qemu = "qemu-x86_64"
+	if platform == "linux/amd64" {
+		if qemuX86 == "" {
+			return spec, fmt.Errorf("qemu-x86_64 disappeared after compatibility planning")
+		}
+		qemu = qemuX86
 	}
 	cmd, err := runner.Command(runner.Options{ProotPath: prootBin, Features: feat, Rootfs: rf, Binds: binds,
 		WorkingDir: wd, FakeRoot: user == "" || user == "root" || user == "0", QemuUser: qemu, Argv: argv})

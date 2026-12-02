@@ -124,7 +124,7 @@ func TestEndToEndProot(t *testing.T) {
 	argv = append(argv[:1], append([]string{"-v", "9"}, argv[1:]...)...)
 	log := filepath.Join(tmp, "log")
 	s := svc.New()
-	if err := s.Start([]svc.Spec{{Name: "app", Argv: argv, Env: append(os.Environ(), "GREETING=ola"), LogPath: log}}); err != nil {
+	if err := s.Start([]svc.Spec{{Name: "app", Argv: argv, Env: append(os.Environ(), "PROOT_NO_SECCOMP=1", "GREETING=ola"), LogPath: log}}); err != nil {
 		t.Fatal(err)
 	}
 	defer s.Stop()
