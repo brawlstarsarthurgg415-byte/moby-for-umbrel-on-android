@@ -17,6 +17,9 @@ import (
 
 // Full CLI flow on this machine with a locally built image (no network).
 func TestUpPsDownOffline(t *testing.T) {
+	// CI runs on Linux, but this integration case validates the Android
+	// invocation, which disables PRoot's seccomp accelerator.
+	t.Setenv("PROOT_NO_SECCOMP", "1")
 	bb, err := os.ReadFile("/usr/bin/busybox")
 	if _, e := exec.LookPath("proot"); err != nil || e != nil {
 		t.Skip("needs proot and /usr/bin/busybox")
