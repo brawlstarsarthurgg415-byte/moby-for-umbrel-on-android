@@ -46,6 +46,11 @@ type opts struct {
 	foreground bool
 	rawArgs []string
 	positional []string
+	command string
+	projectDirectory string
+	removeOrphans bool
+	force bool
+	stop bool
 }
 
 func main() {
@@ -64,7 +69,8 @@ func main() {
 	fs.BoolVar(&o.pull, "pull", false, "force pulling images again")
 	// accepted for compatibility with `docker compose up` as used by Umbrel
 	fs.Var(&o.profiles, "profile", "ignored (accepted for compatibility)")
-	fs.StringVar(&o.envFile, "env-file", "", "ignored (accepted for compatibility)")
+	fs.StringVar(&o.envFile, "env-file", "", "Compose environment file")
+	fs.StringVar(&o.projectDirectory, "project-directory", "", "Compose project directory")
 	fs.StringVar(&o.format, "format", "yaml", "config output format: yaml or json")
 	fs.IntVar(&o.tailLines, "tail", 500, "logs: maximum lines per service")
 	fs.BoolVar(&o.images, "images", false, "config: list images only")
@@ -72,11 +78,12 @@ func main() {
 	fs.BoolVar(&o.detach, "d", false, "run services in the background and return")
 	fs.BoolVar(&o.foreground, "foreground", false, "internal: run detached supervisor in foreground")
 	fs.Bool("build", false, "accepted; image builds are not implemented")
-	fs.Bool("remove-orphans", false, "accepted for compatibility")
-	fs.Bool("force", false, "accepted for compose rm compatibility")
-	fs.Bool("stop", false, "accepted for compose rm compatibility")
+	fs.BoolVar(&o.removeOrphans, "remove-orphans", false, "remove orphan containers")
+	fs.BoolVar(&o.force, "force", false, "accepted for compose rm compatibility")
+	fs.BoolVar(&o.stop, "stop", false, "accepted for compose rm compatibility")
 	fs.Bool("quiet", false, "accepted for pull compatibility")
 	_ = fs.Parse(args)
+	o.command = cmd
 	o.rawArgs = append([]string(nil), os.Args[1:]...)
 	o.positional = append([]string(nil), fs.Args()...)
 	var err error
@@ -213,6 +220,9 @@ func cmdCheck(o opts) error {
 	if err != nil {
 		return err
 	}
+	vmRequired, vmReason, err := projectVMLabReason(o, p)
+	if err != nil { return err }
+	if vmRequired { fmt.Printf("PROJECT VM-LAB: this app is routed as one group because: %s\\n", vmReason) }
 	for _, n := range order {
 		s := p.Services[n]
 		if s.ConfigOnly {
@@ -232,6 +242,7 @@ func cmdCheck(o opts) error {
 		}
 		reason := strings.Join(v.Reasons, "; ")
 		tier := "PROOT"
+		if vmRequired { tier = "VM-LAB"; reason = "app-level VM Lab routing; see project reason above" }
 		if platform == "linux/amd64" {
 			if qemuReady {
 				tier = "QEMU-USER"
@@ -315,6 +326,13 @@ func cmdPull(o opts) error {
 	if err != nil {
 		return err
 	}
+	vmRequired, _, err := projectVMLabReason(o, project)
+	if err != nil { return err }
+	if savedVMBackend(o) { vmRequired = true }
+	if vmRequired {
+		fmt.Println("PULL via shared VM Lab Docker Engine")
+		return vmLabCompose(o, project, "pull")
+	}
 	layout, err := oci.OpenLayout(filepath.Join(o.data, "oci"))
 	if err != nil {
 		return err
@@ -366,6 +384,13 @@ func tailLog(data []byte, limit int) []byte {
 }
 
 func cmdLogs(o opts) error {
+	project, loadErr := load(o)
+	if savedVMBackend(o) { return vmLabCompose(o, project, "logs") }
+	if loadErr == nil {
+		vmRequired, _, err := projectVMLabReason(o, project)
+		if err != nil { return err }
+		if vmRequired { return vmLabCompose(o, project, "logs") }
+	}
 	state := stateDir(o)
 	if len(o.positional) > 0 {
 		for _, name := range o.positional {
@@ -424,6 +449,14 @@ func cmdUp(o opts) error {
 	order, err := p.Order()
 	if err != nil {
 		return err
+	}
+	vmRequired, vmReason, err := projectVMLabReason(o, p)
+	if err != nil { return err }
+	if savedVMBackend(o) { vmRequired = true }
+	if vmRequired {
+		fmt.Println("START app via shared VM Lab: " + vmReason)
+		if err := saveVMBackend(o); err != nil { return err }
+		return vmLabCompose(o, p, "up")
 	}
 	sd := stateDir(o)
 	if err := os.MkdirAll(sd, 0o755); err != nil {
@@ -682,6 +715,21 @@ func prepare(o opts, layout *oci.Layout, reg *oci.Registry, prootBin string, fea
 }
 
 func cmdDown(o opts) error {
+	project, loadErr := load(o)
+	if savedVMBackend(o) {
+		if err := vmLabCompose(o, project, o.command); err != nil { return err }
+		clearSavedBackend(o)
+		return nil
+	}
+	if loadErr == nil {
+		vmRequired, _, err := projectVMLabReason(o, project)
+		if err != nil { return err }
+		if vmRequired {
+			if err := vmLabCompose(o, project, o.command); err != nil { return err }
+			clearSavedBackend(o)
+			return nil
+		}
+	}
 	b, err := os.ReadFile(filepath.Join(stateDir(o), "engine.pid"))
 	if err != nil {
 		return fmt.Errorf("project %q is not running", o.project)
@@ -701,6 +749,13 @@ func cmdDown(o opts) error {
 }
 
 func cmdPs(o opts) error {
+	project, loadErr := load(o)
+	if savedVMBackend(o) { return vmLabCompose(o, project, "ps") }
+	if loadErr == nil {
+		vmRequired, _, err := projectVMLabReason(o, project)
+		if err != nil { return err }
+		if vmRequired { return vmLabCompose(o, project, "ps") }
+	}
 	b, err := os.ReadFile(filepath.Join(stateDir(o), "state.json"))
 	if err != nil {
 		return fmt.Errorf("no state for project %q", o.project)
