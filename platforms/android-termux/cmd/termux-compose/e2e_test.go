@@ -107,7 +107,9 @@ services:
 	}
 	if !ok {
 		_ = up.Process.Kill()
-		t.Fatalf("service did not write volume; output:\n%s", readOut())
+		serviceLog, _ := os.ReadFile(filepath.Join(data, "projects", "t", "logs", "app.log"))
+		state, _ := os.ReadFile(filepath.Join(data, "projects", "t", "state.json"))
+		t.Fatalf("service did not write volume; output:\n%s\nservice log:\n%s\nstate:\n%s", readOut(), serviceLog, state)
 	}
 	time.Sleep(2500 * time.Millisecond) // let state.json refresh
 	ps, _ := exec.Command(bin, args("ps")...).CombinedOutput()
