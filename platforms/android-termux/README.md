@@ -99,3 +99,26 @@ go run ./platforms/android-termux/cmd/compat-probe -active-namespaces
 This is an initial policy layer, **not yet connected to Moby's daemon or
 containerd**. The Android build workflow tests the policy package and builds
 the probe CLI alongside the daemon candidate.
+
+
+## Shared VM Lab prototype
+
+The `platforms/android-termux/vmlab` package now provisions one persistent
+Debian 13 ARM64 guest on demand using QEMU TCG and a pinned cloud image. The
+guest receives Docker Engine, Docker Compose, SSH and qemu-user-static/binfmt
+through cloud-init. Termux home is shared into the guest over 9p so Compose bind
+mounts under the Termux home can persist on the phone. The Docker API proxy and
+QEMU-published app ports bind to host loopback only.
+
+The `termux-compose` hybrid branch routes a whole Compose project into VM Lab
+when any service needs guest-kernel or full Compose behavior. Pure PRoot-safe
+projects remain on the host. A project is not split across the host and guest,
+because that would break Compose service DNS and dependency ordering. Physical
+Android host devices and bind mounts outside the shared Termux home are refused.
+
+This is a guest Docker Engine, not a Docker daemon running directly on Android.
+QEMU uses software TCG without KVM on an unrooted phone, so performance and
+thermal impact must be measured on the actual device. The integration still
+requires a real Termux/S23+ test for first boot, cloud-init, image pulls,
+container lifecycle, ports, storage persistence, Android background limits,
+and shutdown/recovery. Linux CI alone does not prove device compatibility.
