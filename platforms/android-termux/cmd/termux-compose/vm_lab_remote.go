@@ -161,7 +161,7 @@ func appGatewayService(project *compose.Project) (string, int, bool, error) {
 		return "", 0, false, fmt.Errorf("app_proxy APP_PORT %q must be between 1024 and 65535 for local VM Lab forwarding", portText)
 	}
 	for name, service := range project.Services {
-		if name == host || service.ContainerName == host || service.Hostname == host {
+		if name == host {
 			return name, port, true, nil
 		}
 	}
