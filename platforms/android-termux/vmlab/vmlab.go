@@ -271,6 +271,7 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"  - [ln, -sf, /usr/bin/docker-compose, /usr/libexec/docker/cli-plugins/docker-compose]",
 		"  - [systemctl, daemon-reload]",
 		"  - [systemctl, enable, --now, ssh]",
+		"  - [systemctl, enable, --now, systemd-binfmt]",
 		"  - [systemctl, enable, --now, docker]",
 	}
 	return strings.Join(lines, "\n") + "\n"
