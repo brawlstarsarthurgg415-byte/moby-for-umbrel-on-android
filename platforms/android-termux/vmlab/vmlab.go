@@ -468,6 +468,34 @@ func (l *Lab) Start(ctx context.Context) error {
 	l.mu.Unlock(); return err
 }
 
+// stopGuestAfterStartFailure is called by Start while it already owns the
+// VM Lab lifecycle flock. It must not call Stop(), which would recursively
+// acquire that flock and deadlock the first-boot recovery path.
+func (l *Lab) stopGuestAfterStartFailure() {
+	pid := l.readPID()
+	if pid <= 1 || !l.guestProcessAlive(pid) {
+		if pid > 1 { l.clearPID(pid) }
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	_ = l.qmpCommand("system_powerdown", nil)
+	if l.waitGuestExit(ctx, pid, 2*time.Second) {
+		l.clearPID(pid)
+		return
+	}
+	_ = syscall.Kill(pid, syscall.SIGTERM)
+	if l.waitGuestExit(ctx, pid, 2*time.Second) {
+		l.clearPID(pid)
+		return
+	}
+	_ = syscall.Kill(pid, syscall.SIGKILL)
+	if l.waitGuestExit(ctx, pid, 3*time.Second) {
+		l.clearPID(pid)
+	}
+	// Otherwise retain the PID and disk so a later call can recover safely.
+}
+
 func (l *Lab) startGuest(ctx context.Context) error {
 	if _, err := exec.LookPath(l.cfg.QEMU); err != nil { return fmt.Errorf("QEMU ARM64 system emulator not found: %w", err) }
 	if _, err := exec.LookPath(l.cfg.QEMUImg); err != nil { return fmt.Errorf("qemu-img not found: %w", err) }
@@ -520,11 +548,11 @@ func (l *Lab) startGuest(ctx context.Context) error {
 	bootCtx, cancel := context.WithTimeout(ctx, l.cfg.BootTimeout)
 	defer cancel()
 	if err := l.waitDockerReady(bootCtx); err != nil {
-		_ = l.Stop(context.Background())
+		l.stopGuestAfterStartFailure()
 		return err
 	}
 	if err := l.restoreForwards(); err != nil {
-		_ = l.Stop(context.Background())
+		l.stopGuestAfterStartFailure()
 		return err
 	}
 	l.mu.Lock()
@@ -641,7 +669,7 @@ func (l *Lab) RunCompose(ctx context.Context, projectDir, projectName string, fi
 	}
 	if len(files)==0{return nil,errors.New("at least one Compose file is required")}
 	if len(command)==0{return nil,errors.New("Compose command is required")}
-	switch command[0]{case "up","down","ps","logs","pull","config":default:return nil,fmt.Errorf("unsupported VM Lab Compose command %q",command[0])}
+	switch command[0]{case "up","down","ps","logs","pull","config","rm":default:return nil,fmt.Errorf("unsupported VM Lab Compose command %q",command[0])}
 
 	share,err:=filepath.EvalSymlinks(l.cfg.Home);if err!=nil{return nil,fmt.Errorf("resolve VM Lab share: %w",err)}
 	dir,err:=filepath.Abs(projectDir);if err!=nil{return nil,err}

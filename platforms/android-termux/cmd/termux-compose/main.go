@@ -1,5 +1,5 @@
 // termux-compose: a small `docker compose` for Android/Termux (no root).
-// Commands: config, up, down, ps. It runs services with PRoot, never claims
+// Commands: config, up, pull, logs, down, ps, and shared VM Lab control. It never claims
 // container isolation, and refuses services it cannot run instead of faking.
 package main
 
@@ -8,15 +8,19 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"go.yaml.in/yaml/v3"
 
 	"github.com/moby/moby/v2/platforms/android-termux/compose"
 	"github.com/moby/moby/v2/platforms/android-termux/oci"
@@ -41,6 +45,12 @@ type opts struct {
 	profiles multi
 	detach bool
 	foreground bool
+	format string
+	build bool
+	removeOrphans bool
+	tail string
+	follow bool
+	services []string
 	rawArgs []string
 }
 
@@ -65,9 +75,16 @@ func main() {
 	fs.BoolVar(&o.detach, "detach", false, "run services in the background and return")
 	fs.BoolVar(&o.detach, "d", false, "run services in the background and return")
 	fs.BoolVar(&o.foreground, "foreground", false, "internal: run detached supervisor in foreground")
-	fs.Bool("build", false, "ignored")
-	fs.Bool("remove-orphans", false, "ignored")
-	_ = fs.Parse(args)
+	fs.StringVar(&o.format, "format", "", "config output format (yaml or json)")
+	fs.BoolVar(&o.build, "build", false, "build images before starting services")
+	fs.BoolVar(&o.removeOrphans, "remove-orphans", false, "remove containers for services not in the project")
+	fs.StringVar(&o.tail, "tail", "all", "number of log lines per service")
+	fs.BoolVar(&o.follow, "follow", false, "follow log output")
+	fs.Bool("force", false, "accepted for docker compose rm compatibility")
+	fs.Bool("stop", false, "accepted for docker compose rm compatibility")
+	fs.Bool("no-color", false, "disable ANSI colours in logs")
+	if err := fs.Parse(args); err != nil { usage() }
+	o.services = fs.Args()
 	o.rawArgs = append([]string(nil), os.Args[1:]...)
 	var err error
 	switch cmd {
@@ -77,6 +94,12 @@ func main() {
 		err = cmdCheck(o)
 	case "up":
 		err = cmdUp(o)
+	case "pull":
+		err = cmdPull(o)
+	case "logs":
+		err = cmdLogs(o)
+	case "rm":
+		err = cmdRm(o)
 	case "down":
 		err = cmdDown(o)
 	case "ps":
@@ -93,7 +116,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: termux-compose [config|check|up|down|ps|vm-lab] -f compose.yml [-p name] [--data dir]")
+	fmt.Fprintln(os.Stderr, "usage: termux-compose [config|check|up|pull|logs|rm|down|ps|vm-lab] -f compose.yml [-p name] [--data dir]")
 	os.Exit(2)
 }
 
@@ -140,31 +163,98 @@ func cmdConfig(o opts) error {
 	env := envMap()
 	if o.images {
 		p, err := load(o)
-		if err != nil {
-			return err
-		}
+		if err != nil { return err }
 		order, _ := p.Order()
 		for _, n := range order {
-			if img := p.Services[n].Image; img != "" {
-				fmt.Println(img)
-			}
+			if img := p.Services[n].Image; img != "" { fmt.Println(img) }
 		}
 		return nil
 	}
 	var bs [][]byte
 	for _, f := range o.files {
 		b, err := os.ReadFile(f)
-		if err != nil {
-			return err
-		}
+		if err != nil { return err }
 		bs = append(bs, b)
 	}
 	out, err := compose.Render(bs, env)
-	if err != nil {
+	if err != nil { return err }
+	switch strings.ToLower(o.format) {
+	case "", "yaml", "yml":
+		_, err = os.Stdout.Write(out)
 		return err
+	case "json":
+		var document map[string]any
+		if err := yaml.Unmarshal(out, &document); err != nil { return fmt.Errorf("decode rendered Compose YAML: %w", err) }
+		if err := prepareAppProxyConfig(o, document); err != nil { return err }
+		encoded, err := json.Marshal(document)
+		if err != nil { return err }
+		_, err = os.Stdout.Write(append(encoded, '\n'))
+		return err
+	default:
+		return fmt.Errorf("unsupported config format %q (use yaml or json)", o.format)
 	}
-	_, err = os.Stdout.Write(out)
-	return err
+}
+
+// prepareAppProxyConfig maps an app's in-guest service endpoint to a unique
+// loopback port on Android. The Umbrel gateway runs outside QEMU, so it cannot
+// resolve a Compose service name inside the guest Docker network.
+func appProxyPortPath(o opts) string {
+	return filepath.Join(stateDir(o), "app-proxy-host-port")
+}
+
+func prepareAppProxyConfig(o opts, document map[string]any) error {
+	rawServices, ok := document["services"].(map[string]any)
+	if !ok { return nil }
+	rawProxy, ok := rawServices["app_proxy"].(map[string]any)
+	if !ok { return nil }
+	rawEnvironment, ok := rawProxy["environment"].(map[string]any)
+	if !ok { return fmt.Errorf("app_proxy environment must be a mapping for Android Termux routing") }
+	guestPort, err := strconv.Atoi(fmt.Sprint(rawEnvironment["APP_PORT"]))
+	if err != nil || guestPort < 1 || guestPort > 65535 {
+		return fmt.Errorf("app_proxy has an invalid APP_PORT for Android Termux routing")
+	}
+	p, err := load(o)
+	if err != nil { return err }
+	rawEnvironment["APP_HOST"] = "127.0.0.1"
+	if !projectNeedsVMLab(p) {
+		// Native PRoot processes run in the Termux network namespace. Remove
+		// any stale guest forward left by an app that changed runtime type.
+		_ = os.Remove(appProxyPortPath(o))
+		return nil
+	}
+
+	lab, err := newVMLab(o)
+	if err != nil { return err }
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
+	defer cancel()
+	if err := lab.Start(ctx); err != nil { return fmt.Errorf("start shared VM Lab for app gateway: %w", err) }
+
+	// Stable per-app start point; try the next local ports if another app or
+	// process already owns a candidate. The selected forward is persisted by Lab.
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(o.project))
+	start := 40000 + int(hash.Sum32()%20000)
+	var hostPort int
+	for offset := 0; offset < 128; offset++ {
+		candidate := 40000 + ((start - 40000 + offset) % 20000)
+		addErr := lab.AddForward(candidate, guestPort, "tcp")
+		if addErr == nil {
+			hostPort = candidate
+			break
+		}
+		if !lab.Ready() { return fmt.Errorf("VM Lab became unavailable while forwarding app gateway port: %w", addErr) }
+	}
+	if hostPort == 0 { return fmt.Errorf("could not allocate a loopback port for app %q in VM Lab", o.project) }
+	if err := os.MkdirAll(stateDir(o), 0700); err != nil {
+		_ = lab.RemoveForward(hostPort)
+		return fmt.Errorf("create VM Lab project state: %w", err)
+	}
+	if err := os.WriteFile(appProxyPortPath(o), []byte(strconv.Itoa(hostPort)+"\n"), 0600); err != nil {
+		_ = lab.RemoveForward(hostPort)
+		return fmt.Errorf("persist VM Lab app-proxy port: %w", err)
+	}
+	rawEnvironment["APP_PORT"] = strconv.Itoa(hostPort)
+	return nil
 }
 
 func envMap() map[string]string {
@@ -190,16 +280,40 @@ func projectNeedsVMLab(p *compose.Project) bool {
 	return false
 }
 
-func vmLabEnvironment() map[string]string {
+var composeVariablePattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)}`)
+
+func vmLabEnvironment(o opts) (map[string]string, error) {
+	// Forward only variables actually referenced by the Compose documents.
+	// Passing the entire Termux environment would unnecessarily expose unrelated
+	// process credentials to the guest Docker daemon.
+	referenced := map[string]bool{
+		"UMBREL_DATA_DIR": true,
+		"UMBREL_DOMAIN": true,
+		"DEVICE_HOSTNAME": true,
+		"BITCOIN_NETWORK": true,
+		"TOR_PROXY_IP": true,
+		"TOR_PROXY_PORT": true,
+		"TOR_PASSWORD": true,
+		"TOR_HASHED_PASSWORD": true,
+		"REMOTE_TOR_ACCESS": true,
+		"NETWORK_IP": true,
+		"GATEWAY_IP": true,
+	}
+	for _, filename := range o.files {
+		data, err := os.ReadFile(filename)
+		if err != nil { return nil, fmt.Errorf("read Compose file %s for environment selection: %w", filename, err) }
+		for _, match := range composeVariablePattern.FindAllSubmatch(data, -1) {
+			if len(match) > 1 { referenced[string(match[1])] = true }
+		}
+	}
 	env := make(map[string]string)
 	for _, entry := range os.Environ() {
 		key, value, _ := strings.Cut(entry, "=")
-		if strings.HasPrefix(key, "APP_") || key == "UMBREL_DATA_DIR" ||
-			key == "UMBREL_DOMAIN" || key == "DEVICE_HOSTNAME" {
+		if referenced[key] {
 			env[key] = value
 		}
 	}
-	return env
+	return env, nil
 }
 
 func vmLabHostPort(spec string) (int, string, error) {
@@ -285,7 +399,7 @@ func runVMLabCompose(o opts, p *compose.Project, action string) error {
 			}
 		}
 	}
-	projectDir, err := os.Getwd()
+	projectDir, err := filepath.Abs(filepath.Dir(o.files[0]))
 	if err != nil { return err }
 	shareDirectory := os.Getenv("UMBREL_DATA_DIR")
 	if shareDirectory == "" {
@@ -294,12 +408,32 @@ func runVMLabCompose(o opts, p *compose.Project, action string) error {
 		shareDirectory = filepath.Join(home, "umbrel-data")
 	}
 	if err := validateVMLabVolumeSources(p, shareDirectory, projectDir); err != nil { return err }
+	for _, service := range p.Services {
+		if service.ConfigOnly { continue }
+		if service.NetworkMode == "host" {
+			return fmt.Errorf("service %s requests network_mode: host; Android VM Lab cannot share the Android host network", service.Name)
+		}
+		if len(service.Devices) > 0 {
+			return fmt.Errorf("service %s requests host devices; device passthrough is unavailable in unrooted Android VM Lab", service.Name)
+		}
+	}
 	args := []string{action}
-	if action == "up" && o.detach { args = append(args, "-d") }
-	output, err := lab.RunCompose(ctx, projectDir, o.project, o.files, vmLabEnvironment(), args)
+	switch action {
+	case "up":
+		if o.detach { args = append(args, "-d") }
+		if o.build { args = append(args, "--build") }
+		if o.removeOrphans { args = append(args, "--remove-orphans") }
+	case "logs":
+		if o.follow { args = append(args, "--follow") }
+		if o.tail != "" { args = append(args, "--tail", o.tail) }
+	}
+	args = append(args, o.services...)
+	environment, err := vmLabEnvironment(o)
+	if err != nil { return err }
+	output, err := lab.RunCompose(ctx, projectDir, o.project, o.files, environment, args)
 	if len(output) > 0 { _, _ = os.Stdout.Write(output) }
 	if err != nil { return err }
-	if action == "down" {
+	if action == "down" || action == "rm" {
 		for _, service := range p.Services {
 			for _, spec := range service.Ports {
 				port, _, parseErr := vmLabHostPort(spec)
@@ -307,6 +441,12 @@ func runVMLabCompose(o opts, p *compose.Project, action string) error {
 					if removeErr := lab.RemoveForward(port); removeErr != nil { return removeErr }
 				}
 			}
+		}
+		if data, readErr := os.ReadFile(appProxyPortPath(o)); readErr == nil {
+			if port, parseErr := strconv.Atoi(strings.TrimSpace(string(data))); parseErr == nil {
+				if removeErr := lab.RemoveForward(port); removeErr != nil { return removeErr }
+			}
+			_ = os.Remove(appProxyPortPath(o))
 		}
 	}
 	_ = os.MkdirAll(stateDir(o), 0700)
@@ -361,6 +501,76 @@ func cmdCheck(o opts) error {
 		fmt.Printf("%-20s image=%s\n", "", s.Image)
 	}
 	return nil
+}
+
+func cmdPull(o opts) error {
+	p, err := load(o)
+	if err != nil { return err }
+	if projectNeedsVMLab(p) { return runVMLabCompose(o, p, "pull") }
+	parts := strings.SplitN(o.arch, "/", 2)
+	if len(parts) != 2 { return fmt.Errorf("platform must be OS/ARCH") }
+	layout, err := oci.OpenLayout(filepath.Join(o.data, "oci"))
+	if err != nil { return err }
+	reg, err := oci.NewRegistry(layout, oci.PullOptions{
+		PlatformOS: parts[0], PlatformArchitecture: parts[1],
+		MaxBlobBytes: 2 << 30, MaxTotalBytes: 6 << 30,
+	})
+	if err != nil { return err }
+	for _, service := range p.Services {
+		if service.ConfigOnly || service.Image == "" { continue }
+		cache := filepath.Join(o.data, "images", safeName(service.Image)+".json")
+		if _, statErr := os.Stat(cache); statErr == nil && !o.pull { continue }
+		result, pullErr := reg.Pull(context.Background(), service.Image)
+		if pullErr != nil { return fmt.Errorf("pull %s: %w", service.Image, pullErr) }
+		if err := os.MkdirAll(filepath.Dir(cache), 0700); err != nil { return err }
+		data, err := json.Marshal(result)
+		if err != nil { return err }
+		if err := os.WriteFile(cache, data, 0600); err != nil { return err }
+		fmt.Printf("pulled %s\n", service.Image)
+	}
+	return nil
+}
+
+func cmdLogs(o opts) error {
+	p, err := load(o)
+	if err != nil { return err }
+	if projectNeedsVMLab(p) { return runVMLabCompose(o, p, "logs") }
+	logDir := filepath.Join(stateDir(o), "logs")
+	if len(o.services) == 0 {
+		entries, err := os.ReadDir(logDir)
+		if err != nil { return fmt.Errorf("no service logs found: %w", err) }
+		for _, entry := range entries {
+			if entry.IsDir() { continue }
+			if err := printTail(filepath.Join(logDir, entry.Name()), o.tail); err != nil { return err }
+		}
+		return nil
+	}
+	for _, service := range o.services {
+		if err := printTail(filepath.Join(logDir, service+".log"), o.tail); err != nil { return err }
+	}
+	return nil
+}
+
+func cmdRm(o opts) error {
+	p, err := load(o)
+	if err == nil && projectNeedsVMLab(p) {
+		return runVMLabCompose(o, p, "rm")
+	}
+	// Native Termux components are ordinary supervised processes rather than
+	// OCI containers; removing them is the same lifecycle operation as down.
+	return cmdDown(o)
+}
+
+func printTail(path, count string) error {
+	data, err := os.ReadFile(path)
+	if err != nil { return err }
+	if count == "" || count == "all" { _, err = os.Stdout.Write(data); return err }
+	n, err := strconv.Atoi(count)
+	if err != nil || n < 0 { return fmt.Errorf("invalid --tail value %q", count) }
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if n < len(lines) { lines = lines[len(lines)-n:] }
+	_, err = fmt.Fprintln(os.Stdout, strings.Join(lines, "\n"))
+	return err
 }
 
 func stateDir(o opts) string { return filepath.Join(o.data, "projects", o.project) }

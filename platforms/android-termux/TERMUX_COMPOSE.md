@@ -11,7 +11,7 @@ raiz, mas **não isola** processos, rede nem memória.
 | `compose` | lê `docker-compose.yml`, mescla vários `-f`, ordena dependências, classifica cada serviço (NATIVE / ADAPT / EMULATE), gera o YAML de `config` |
 | `runner` | camadas → rootfs; monta a linha do PRoot (volumes, env, entrypoint, fake root, qemu-user para x86); detecta flags do PRoot instalado |
 | `svc` | supervisor: inicia em ordem, para em ordem inversa, reinicia por política, logs por serviço |
-| `cmd/termux-compose` | CLI: `config`, `config --images`, `check`, `up`, `down`, `ps` (aceita flags antes do subcomando, como o `docker compose`) |
+| `cmd/termux-compose` | CLI: `config`, `config --format json`, `config --images`, `check`, `pull`, `up`, `logs`, `rm`, `down`, `ps`, `vm-lab` |
 | `scripts/docker` | `docker compose ...`, `docker pull`, `docker info` mapeados para as peças acima |
 
 ## Instalar e rodar no Termux (comandos curtos)
@@ -51,7 +51,7 @@ Parar: `termux-compose down -p NOME`. Estado em `~/.termux-engine`.
 - Rodar o `umbreld` (Node) e instalar apps da loja do Umbrel.
 
 ### VM LAB COMPARTILHADA (implementação experimental)
-- Serviços Compose classificados como ADAPT ou EMULATE são encaminhados como um projeto inteiro para uma Debian 13 ARM64 persistente, executada por QEMU TCG.
+- Apps cujo Compose contém somente serviços NATIVE são executados por PRoot no Termux. Se qualquer serviço exigir ADAPT ou EMULATE, **o projeto Compose inteiro** é encaminhado para a Debian 13 ARM64 persistente na VM-Lab. Isso preserva a rede e as dependências entre os serviços, mas ainda não separa automaticamente os serviços nativos e os convidados de um mesmo Compose; essa divisão por serviço precisa de uma ponte de rede e descoberta entre os dois runtimes.
 - A VM instala Docker Engine e Docker Compose v2; a execução remota usa SSH local com chave dedicada. Disco, PID, hora de início e encaminhamentos de porta são persistidos, permitindo reutilizar a VM entre chamadas do CLI.
 - A VM recebe apenas o diretório `UMBREL_DATA_DIR` (por padrão `~/umbrel-data`), nunca todo o `$HOME`. Arquivos Compose e bind mounts fora desse diretório são recusados, com exceção do socket Docker dentro do guest.
 - O comando `termux-compose vm-lab status|start|stop` permite verificar e controlar a VM compartilhada. Parar um projeto com `down` não desliga a VM, pois outros apps podem usá-la.
@@ -60,4 +60,6 @@ Parar: `termux-compose down -p NOME`. Estado em `~/.termux-engine`.
 ### AINDA NÃO VALIDADO
 - Primeiro boot Debian, instalação do Docker e do QEMU binfmt no S23+; ainda depende de teste real no telefone.
 - Nem todo requisito de host é reproduzível dentro da VM: dispositivos Android/USB, modo de rede host, GPU e permissões específicas continuam incompatíveis.
+- Ainda não há divisão automática por serviço dentro de um único Compose: apps mistos rodam inteiros na VM-Lab se ao menos um serviço exigir esse runtime. Componentes nativos declarados em `runtimeComponents` seguem o supervisor por componente.
+- Verificar que todos os comandos usados pelo script legado do Umbrel foram cobertos (`config --format json`, `pull`, `up`, `logs`, `rm`, `down`). `docker inspect`, API Docker completa, builds de imagens e outras chamadas fora do subconjunto ainda podem falhar.
 - O catálogo não pode ser marcado como totalmente compatível até que cada app seja testado. CI não substitui o primeiro boot no aparelho.

@@ -12,9 +12,14 @@ import (
 
 func testLab(t *testing.T) *Lab {
 	t.Helper()
+	termuxHome, err := os.UserHomeDir()
+	if err != nil { t.Fatal(err) }
+	sharedData, err := os.MkdirTemp(termuxHome, ".umbrel-vm-lab-test-")
+	if err != nil { t.Fatal(err) }
+	t.Cleanup(func() { _ = os.RemoveAll(sharedData) })
 	lab, err := New(Config{
 		Root: filepath.Join(t.TempDir(), "lab"),
-		Home: filepath.Join(t.TempDir(), "termux-home"),
+		Home: sharedData,
 		ImageURL: defaultImageURL,
 		ImageSHA256: defaultImageSHA,
 	})
@@ -41,6 +46,16 @@ func TestPathInsideRequiresDescendant(t *testing.T) {
 	child := filepath.Join(root, "app-data", "example")
 	if !pathInside(root, child) { t.Fatal("expected child path inside share") }
 	if pathInside(root, filepath.Join(filepath.Dir(root), "private")) { t.Fatal("private sibling must be outside share") }
+}
+
+func TestNewRejectsShareOutsideTermuxHome(t *testing.T) {
+	_, err := New(Config{
+		Root: filepath.Join(t.TempDir(), "lab"),
+		Home: filepath.Join(t.TempDir(), "private-share"),
+		ImageURL: defaultImageURL,
+		ImageSHA256: defaultImageSHA,
+	})
+	if err == nil { t.Fatal("expected an external host directory to be rejected as the VM share") }
 }
 
 func TestNewRejectsUnsafeImageSourceAndDigest(t *testing.T) {
