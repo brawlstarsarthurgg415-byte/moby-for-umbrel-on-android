@@ -77,6 +77,7 @@ func TestVMBackendStateSurvivesComposeFileChanges(t *testing.T) {
 func TestCreateVMLabComposeFileDropsUmbrelConfigOnlyServices(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("APP_DATA_DIR", "")
 	t.Setenv("UMBREL_ENGINE_DATA_DIR", filepath.Join(home, ".local", "share", "termux-engine"))
 	appDir := filepath.Join(home, "apps", "sample")
 	if err := os.MkdirAll(appDir, 0700); err != nil { t.Fatal(err) }
@@ -95,4 +96,22 @@ func TestCreateVMLabComposeFileDropsUmbrelConfigOnlyServices(t *testing.T) {
 	}
 	cleanup()
 	if _, err := os.Stat(generated); !os.IsNotExist(err) { t.Fatal("temporary guest Compose file was not removed") }
+}
+
+func TestAppGatewayConfigFileRoutesVMPortWithoutAppProxyComposeService(t *testing.T) {
+	appData := t.TempDir()
+	t.Setenv("APP_DATA_DIR", appData)
+	data := []byte(`{"APP_HOST":"web","APP_PORT":"3456"}`)
+	if err := os.WriteFile(filepath.Join(appData, "app-gateway.json"), data, 0600); err != nil { t.Fatal(err) }
+	project := &compose.Project{Services: map[string]*compose.Service{
+		"web": {Name: "web", Image: "example/web:latest"},
+	}}
+	name, port, enabled, err := appGatewayService(project)
+	if err != nil { t.Fatal(err) }
+	if !enabled || name != "web" || port != 3456 { t.Fatalf("unexpected gateway mapping: %q %d %v", name, port, enabled) }
+	forwards, err := projectPortForwards(project)
+	if err != nil { t.Fatal(err) }
+	if len(forwards) != 1 || forwards[0] != (portForward{HostPort: 3456, GuestPort: 3456, Protocol: "tcp"}) {
+		t.Fatalf("unexpected app gateway forwards: %#v", forwards)
+	}
 }
