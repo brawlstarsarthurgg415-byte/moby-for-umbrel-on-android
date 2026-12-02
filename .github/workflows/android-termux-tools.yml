@@ -33,17 +33,19 @@ jobs:
           test -z "$(gofmt -l platforms/android-termux/compose platforms/android-termux/svc platforms/android-termux/runner platforms/android-termux/cmd/termux-compose)"
           sh platforms/android-termux/scripts/run-tests.sh
       - name: Build ARM64 binaries (android and linux targets)
+        working-directory: platforms/android-termux
         env:
           CGO_ENABLED: '0'
           GOARCH: arm64
+          GOWORK: 'off'
         run: |
           for t in android linux; do
-            mkdir -p dist/$t-arm64
+            mkdir -p "$GITHUB_WORKSPACE/dist/$t-arm64"
             for c in termux-compose oci-pull termux-engine compat-probe; do
-              GOOS=$t go build -trimpath -ldflags="-s -w" -o dist/$t-arm64/$c ./platforms/android-termux/cmd/$c
+              GOOS=$t go build -trimpath -ldflags="-s -w" -o "$GITHUB_WORKSPACE/dist/$t-arm64/$c" "./cmd/$c"
             done
           done
-          file dist/android-arm64/termux-compose
+          file "$GITHUB_WORKSPACE/dist/android-arm64/termux-compose"
       - uses: actions/upload-artifact@v4
         with:
           name: termux-tools-arm64
