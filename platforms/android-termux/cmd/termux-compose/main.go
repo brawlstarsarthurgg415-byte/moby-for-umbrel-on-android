@@ -198,8 +198,15 @@ func cmdConfig(o opts) error {
 // prepareAppProxyConfig maps an app's in-guest service endpoint to a unique
 // loopback port on Android. The Umbrel gateway runs outside QEMU, so it cannot
 // resolve a Compose service name inside the guest Docker network.
+type appProxyForwardState struct {
+	HostPort int `json:"hostPort"`
+	ListenPort int `json:"listenPort"`
+	TargetService string `json:"targetService"`
+	TargetPort int `json:"targetPort"`
+}
+
 func appProxyPortPath(o opts) string {
-	return filepath.Join(stateDir(o), "app-proxy-host-port")
+	return filepath.Join(stateDir(o), "app-proxy-host-port.json")
 }
 
 func prepareAppProxyConfig(o opts, document map[string]any) error {
@@ -209,6 +216,10 @@ func prepareAppProxyConfig(o opts, document map[string]any) error {
 	if !ok { return nil }
 	rawEnvironment, ok := rawProxy["environment"].(map[string]any)
 	if !ok { return fmt.Errorf("app_proxy environment must be a mapping for Android Termux routing") }
+	targetHost, ok := rawEnvironment["APP_HOST"].(string)
+	if !ok || strings.TrimSpace(targetHost) == "" {
+		return fmt.Errorf("app_proxy has an invalid APP_HOST for Android Termux routing")
+	}
 	guestPort, err := strconv.Atoi(fmt.Sprint(rawEnvironment["APP_PORT"]))
 	if err != nil || guestPort < 1 || guestPort > 65535 {
 		return fmt.Errorf("app_proxy has an invalid APP_PORT for Android Termux routing")
@@ -233,13 +244,15 @@ func prepareAppProxyConfig(o opts, document map[string]any) error {
 	// process already owns a candidate. The selected forward is persisted by Lab.
 	hash := fnv.New32a()
 	_, _ = hash.Write([]byte(o.project))
-	start := 40000 + int(hash.Sum32()%20000)
-	var hostPort int
+	hostStart := 40000 + int(hash.Sum32()%20000)
+	listenStart := 30000 + int((hash.Sum32()>>8)%10000)
+	var hostPort, listenPort int
 	for offset := 0; offset < 128; offset++ {
-		candidate := 40000 + ((start - 40000 + offset) % 20000)
-		addErr := lab.AddForward(candidate, guestPort, "tcp")
+		candidate := 40000 + ((hostStart - 40000 + offset) % 20000)
+		guestCandidate := 30000 + ((listenStart - 30000 + offset) % 10000)
+		addErr := lab.AddForward(candidate, guestCandidate, "tcp")
 		if addErr == nil {
-			hostPort = candidate
+			hostPort, listenPort = candidate, guestCandidate
 			break
 		}
 		if !lab.Ready() { return fmt.Errorf("VM Lab became unavailable while forwarding app gateway port: %w", addErr) }
@@ -249,7 +262,13 @@ func prepareAppProxyConfig(o opts, document map[string]any) error {
 		_ = lab.RemoveForward(hostPort)
 		return fmt.Errorf("create VM Lab project state: %w", err)
 	}
-	if err := os.WriteFile(appProxyPortPath(o), []byte(strconv.Itoa(hostPort)+"\n"), 0600); err != nil {
+	state := appProxyForwardState{
+		HostPort:hostPort, ListenPort:listenPort,
+		TargetService:targetHost, TargetPort:guestPort,
+	}
+	data, err := json.Marshal(state)
+	if err != nil { _ = lab.RemoveForward(hostPort); return err }
+	if err := os.WriteFile(appProxyPortPath(o), data, 0600); err != nil {
 		_ = lab.RemoveForward(hostPort)
 		return fmt.Errorf("persist VM Lab app-proxy port: %w", err)
 	}
@@ -262,6 +281,11 @@ func envMap() map[string]string {
 	for _, e := range os.Environ() {
 		k, v, _ := strings.Cut(e, "=")
 		env[k] = v
+	}
+	if referenced["GATEWAY_IP"] {
+		// QEMU user networking exposes the Android host at 10.0.2.2 from
+		// the Debian guest; the upstream umbrelOS bridge address is not valid here.
+		env["GATEWAY_IP"] = "10.0.2.2"
 	}
 	return env
 }
@@ -399,7 +423,7 @@ func runVMLabCompose(o opts, p *compose.Project, action string) error {
 			}
 		}
 	}
-	projectDir, err := filepath.Abs(filepath.Dir(o.files[0]))
+	projectDir, err := filepath.Abs(filepath.Dir(o.files[len(o.files)-1]))
 	if err != nil { return err }
 	shareDirectory := os.Getenv("UMBREL_DATA_DIR")
 	if shareDirectory == "" {
@@ -433,6 +457,16 @@ func runVMLabCompose(o opts, p *compose.Project, action string) error {
 	output, err := lab.RunCompose(ctx, projectDir, o.project, o.files, environment, args)
 	if len(output) > 0 { _, _ = os.Stdout.Write(output) }
 	if err != nil { return err }
+	if action == "up" {
+		if data, readErr := os.ReadFile(appProxyPortPath(o)); readErr == nil {
+			var state appProxyForwardState
+			if json.Unmarshal(data, &state) == nil {
+				if proxyErr := lab.StartAppProxy(ctx, projectDir, o.project, o.files, environment, state.TargetService, state.TargetPort, state.ListenPort); proxyErr != nil {
+					return proxyErr
+				}
+			}
+		}
+	}
 	if action == "down" || action == "rm" {
 		for _, service := range p.Services {
 			for _, spec := range service.Ports {
@@ -443,8 +477,10 @@ func runVMLabCompose(o opts, p *compose.Project, action string) error {
 			}
 		}
 		if data, readErr := os.ReadFile(appProxyPortPath(o)); readErr == nil {
-			if port, parseErr := strconv.Atoi(strings.TrimSpace(string(data))); parseErr == nil {
-				if removeErr := lab.RemoveForward(port); removeErr != nil { return removeErr }
+			var state appProxyForwardState
+			if json.Unmarshal(data, &state) == nil {
+				if stopErr := lab.StopAppProxy(ctx, state.ListenPort); stopErr != nil { return stopErr }
+				if removeErr := lab.RemoveForward(state.HostPort); removeErr != nil { return removeErr }
 			}
 			_ = os.Remove(appProxyPortPath(o))
 		}

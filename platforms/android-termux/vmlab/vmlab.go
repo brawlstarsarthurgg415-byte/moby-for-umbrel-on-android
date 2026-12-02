@@ -105,6 +105,16 @@ func New(cfg Config) (*Lab, error) {
 		return nil, fmt.Errorf("VM Lab data path cannot contain commas, whitespace or newlines: %q", home)
 	}
 	if err := os.MkdirAll(home, 0700); err != nil { return nil, fmt.Errorf("create Umbrel data share: %w", err) }
+	resolvedHome, err := filepath.EvalSymlinks(home)
+	if err != nil { return nil, fmt.Errorf("resolve VM Lab data share: %w", err) }
+	resolvedUserHome, err := filepath.EvalSymlinks(userHome)
+	if err != nil { return nil, fmt.Errorf("resolve Termux HOME: %w", err) }
+	resolvedRelative, err := filepath.Rel(resolvedUserHome, resolvedHome)
+	if err != nil || resolvedRelative == "." || resolvedRelative == ".." ||
+		strings.HasPrefix(resolvedRelative, ".."+string(filepath.Separator)) || filepath.IsAbs(resolvedRelative) {
+		return nil, errors.New("VM Lab data share resolves outside Termux HOME; symlink escapes are forbidden")
+	}
+	home = resolvedHome
 	if cfg.QEMU == "" { cfg.QEMU = os.Getenv("UMBREL_QEMU_SYSTEM_AARCH64") }
 	if cfg.QEMU == "" { cfg.QEMU = "qemu-system-aarch64" }
 	if cfg.QEMUImg == "" { cfg.QEMUImg = os.Getenv("UMBREL_QEMU_IMG") }
@@ -328,6 +338,7 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"  - docker.io",
 		"  - docker-compose",
 		"  - qemu-user-binfmt",
+		"  - socat",
 		"  - openssh-server",
 		"  - rsync",
 		"write_files:",
@@ -457,6 +468,7 @@ func (l *Lab) Start(ctx context.Context) error {
 	if pid > 1 && l.guestProcessAlive(pid) {
 		l.mu.Lock(); l.started=l.readStartedAt(); l.mu.Unlock()
 		err := l.waitDockerReady(ctx)
+		if err == nil { err = l.ensureGuestNetwork(ctx) }
 		l.mu.Lock(); l.starting=false
 		if err != nil { l.lastErr=err; l.ready=false } else { l.lastErr=nil; l.ready=true }
 		l.mu.Unlock(); return err
@@ -551,6 +563,10 @@ func (l *Lab) startGuest(ctx context.Context) error {
 		l.stopGuestAfterStartFailure()
 		return err
 	}
+	if err := l.ensureGuestNetwork(bootCtx); err != nil {
+		l.stopGuestAfterStartFailure()
+		return err
+	}
 	if err := l.restoreForwards(); err != nil {
 		l.stopGuestAfterStartFailure()
 		return err
@@ -576,6 +592,105 @@ func copyFile(source, destination string) error {
 	if copyErr != nil { _ = os.Remove(destination); return copyErr }
 	if syncErr != nil { _ = os.Remove(destination); return syncErr }
 	return closeErr
+}
+
+func (l *Lab) runSSHScript(ctx context.Context, script string) ([]byte, error) {
+	privateKey := filepath.Join(l.cfg.Root, "ssh", "id_ed25519")
+	ssh := exec.CommandContext(ctx, "ssh", "-i", privateKey, "-p", "2222",
+		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=no",
+		"-o", "UserKnownHostsFile=/dev/null", "-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=10", "umbrel@127.0.0.1", "sh", "-s")
+	ssh.Stdin = strings.NewReader(script)
+	output, err := ssh.CombinedOutput()
+	if err != nil { return output, fmt.Errorf("VM Lab guest command failed: %w: %s", err, strings.TrimSpace(string(output))) }
+	return output, nil
+}
+
+func (l *Lab) ensureGuestNetwork(ctx context.Context) error {
+	script := "set -eu\n" +
+		"docker network inspect umbrel_main_network >/dev/null 2>&1 || " +
+		"docker network create --driver bridge umbrel_main_network >/dev/null\n"
+	if _, err := l.runSSHScript(ctx, script); err != nil {
+		return fmt.Errorf("prepare shared Umbrel Docker network in VM Lab: %w", err)
+	}
+	return nil
+}
+
+// StartAppProxy exposes one guest Docker service on a dedicated guest-host TCP
+// port. QEMU forwards the Android loopback port to this socat listener.
+func (l *Lab) StartAppProxy(ctx context.Context, projectDir, projectName string, files []string, environment map[string]string, service string, targetPort, listenPort int) error {
+	release, lockErr := l.withProcessLock()
+	if lockErr != nil { return lockErr }
+	defer release()
+	if !l.Ready() { return errors.New("VM Lab guest is not ready") }
+	if targetPort < 1 || targetPort > 65535 || listenPort < 1024 || listenPort > 65535 {
+		return errors.New("VM Lab app-proxy ports are out of range")
+	}
+	for _, r := range service {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.') {
+			return fmt.Errorf("invalid app-proxy service name %q", service)
+		}
+	}
+	share, err := filepath.EvalSymlinks(l.cfg.Home)
+	if err != nil { return fmt.Errorf("resolve VM Lab share: %w", err) }
+	dir, err := filepath.Abs(projectDir)
+	if err != nil { return err }
+	dir, err = filepath.EvalSymlinks(dir)
+	if err != nil { return err }
+	if filepath.Clean(share) != filepath.Clean(dir) && !pathInside(share, dir) {
+		return errors.New("app-proxy project directory is outside the Umbrel data share")
+	}
+	var script strings.Builder
+	script.WriteString("set -eu\ncd " + shellQuote(dir) + "\n")
+	for key, value := range environment {
+		if key == "" { return errors.New("empty environment variable name") }
+		for _, r := range key {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_') {
+				return fmt.Errorf("invalid environment variable name %q", key)
+			}
+		}
+		script.WriteString("export " + key + "=" + shellQuote(value) + "\n")
+	}
+	script.WriteString("cid=$(docker-compose --project-name " + shellQuote(projectName) + " --project-directory " + shellQuote(dir))
+	for _, file := range files {
+		if !filepath.IsAbs(file) { file = filepath.Join(dir, file) }
+		file, err = filepath.Abs(file)
+		if err != nil { return err }
+		file, err = filepath.EvalSymlinks(file)
+		if err != nil { return fmt.Errorf("resolve Compose file for app proxy: %w", err) }
+		if !pathInside(share, file) { return errors.New("Compose file for app proxy is outside the Umbrel data share") }
+		script.WriteString(" --file " + shellQuote(file))
+	}
+	script.WriteString(" ps -q " + shellQuote(service) + ")\n")
+	script.WriteString("if [ -z \"$cid\" ]; then exit 3; fi\n")
+	script.WriteString("ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \"$cid\")\n")
+	script.WriteString("if [ -z \"$ip\" ]; then exit 4; fi\n")
+	script.WriteString("mkdir -p \"$HOME/.local/state/umbrel-vm-lab\"\n")
+	script.WriteString("pidfile=\"$HOME/.local/state/umbrel-vm-lab/proxy-" + strconv.Itoa(listenPort) + ".pid\"\n")
+	script.WriteString("if [ -f \"$pidfile\" ]; then kill \"$(cat \"$pidfile\")\" 2>/dev/null || true; rm -f \"$pidfile\"; fi\n")
+	script.WriteString("nohup socat TCP-LISTEN:" + strconv.Itoa(listenPort) + ",bind=0.0.0.0,reuseaddr,fork TCP:\"$ip\":" + strconv.Itoa(targetPort) + " >/dev/null 2>&1 </dev/null &\n")
+	script.WriteString("echo $! > \"$pidfile\"\n")
+	_, err = l.runSSHScript(ctx, script.String())
+	if err != nil {
+		// A service may not have been started yet when Umbrel first starts the
+		// optional Tor project; the next Compose up retries this mapping.
+		if strings.Contains(err.Error(), "exit status 3") { return nil }
+		return fmt.Errorf("start VM Lab app proxy for service %s: %w", service, err)
+	}
+	return nil
+}
+
+func (l *Lab) StopAppProxy(ctx context.Context, listenPort int) error {
+	release, lockErr := l.withProcessLock()
+	if lockErr != nil { return lockErr }
+	defer release()
+	if listenPort < 1024 || listenPort > 65535 { return errors.New("VM Lab app-proxy port is out of range") }
+	script := "set -eu\n" +
+		"pidfile=\"$HOME/.local/state/umbrel-vm-lab/proxy-" + strconv.Itoa(listenPort) + ".pid\"\n" +
+		"if [ -f \"$pidfile\" ]; then kill \"$(cat \"$pidfile\")\" 2>/dev/null || true; rm -f \"$pidfile\"; fi\n"
+	_, err := l.runSSHScript(ctx, script)
+	if err != nil { return fmt.Errorf("stop VM Lab app proxy: %w", err) }
+	return nil
 }
 
 func (l *Lab) waitDockerReady(ctx context.Context) error {
@@ -662,6 +777,9 @@ func pathInside(root,path string) bool {
 // RunCompose invokes the actual docker-compose binary inside the persistent
 // Debian guest. Project files must reside inside the Umbrel-only 9p share.
 func (l *Lab) RunCompose(ctx context.Context, projectDir, projectName string, files []string, environment map[string]string, command []string) ([]byte,error) {
+	release, lockErr := l.withProcessLock()
+	if lockErr != nil { return nil, lockErr }
+	defer release()
 	if !l.Ready(){return nil,errors.New("VM Lab Docker guest is not ready")}
 	if projectName==""{return nil,errors.New("Compose project name is required")}
 	for _,r:=range projectName {
@@ -690,21 +808,15 @@ func (l *Lab) RunCompose(ctx context.Context, projectDir, projectName string, fi
 		for _,r:=range key{if !(r>='a'&&r<='z'||r>='A'&&r<='Z'||r>='0'&&r<='9'||r=='_'){return nil,fmt.Errorf("invalid environment variable name %q",key)}}
 		script.WriteString("export "+key+"="+shellQuote(value)+"\n")
 	}
-	script.WriteString("exec docker-compose --project-name "+shellQuote(projectName))
+	script.WriteString("exec docker-compose --project-name "+shellQuote(projectName)+" --project-directory "+shellQuote(dir))
 	for _,file:=range resolved{script.WriteString(" --file "+shellQuote(file))}
 	for _,arg:=range command{
 		if strings.ContainsAny(arg,"\r\n\x00"){return nil,errors.New("invalid newline or NUL in Compose argument")}
 		script.WriteString(" "+shellQuote(arg))
 	}
 	script.WriteString("\n")
-	privateKey:=filepath.Join(l.cfg.Root,"ssh","id_ed25519")
-	ssh:=exec.CommandContext(ctx,"ssh","-i",privateKey,"-p","2222",
-		"-o","IdentitiesOnly=yes","-o","StrictHostKeyChecking=no",
-		"-o","UserKnownHostsFile=/dev/null","-o","BatchMode=yes",
-		"-o","ConnectTimeout=10","umbrel@127.0.0.1","sh","-s")
-	ssh.Stdin=strings.NewReader(script.String())
-	output,err:=ssh.CombinedOutput()
-	if err!=nil{return output,fmt.Errorf("VM Lab docker-compose %s failed: %w: %s",command[0],err,strings.TrimSpace(string(output)))}
+	output,err:=l.runSSHScript(ctx,script.String())
+	if err!=nil{return output,fmt.Errorf("VM Lab docker-compose %s failed: %w",command[0],err)}
 	return output,nil
 }
 

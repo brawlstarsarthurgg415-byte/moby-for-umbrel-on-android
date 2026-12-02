@@ -53,13 +53,14 @@ Parar: `termux-compose down -p NOME`. Estado em `~/.termux-engine`.
 ### VM LAB COMPARTILHADA (implementação experimental)
 - Apps cujo Compose contém somente serviços NATIVE são executados por PRoot no Termux. Se qualquer serviço exigir ADAPT ou EMULATE, **o projeto Compose inteiro** é encaminhado para a Debian 13 ARM64 persistente na VM-Lab. Isso preserva a rede e as dependências entre os serviços, mas ainda não separa automaticamente os serviços nativos e os convidados de um mesmo Compose; essa divisão por serviço precisa de uma ponte de rede e descoberta entre os dois runtimes.
 - A VM instala Docker Engine e Docker Compose v2; a execução remota usa SSH local com chave dedicada. Disco, PID, hora de início e encaminhamentos de porta são persistidos, permitindo reutilizar a VM entre chamadas do CLI.
-- A VM recebe apenas o diretório `UMBREL_DATA_DIR` (por padrão `~/umbrel-data`), nunca todo o `$HOME`. Arquivos Compose e bind mounts fora desse diretório são recusados, com exceção do socket Docker dentro do guest.
+- A VM recebe apenas o diretório `UMBREL_DATA_DIR` (por padrão `~/umbrel-data`), nunca todo o `$HOME`. O caminho é validado após resolver symlinks. Arquivos Compose e bind mounts fora desse diretório são recusados. O entrypoint do Tor e os fragmentos comuns do Umbrel são copiados para essa área compartilhada.
 - O comando `termux-compose vm-lab status|start|stop` permite verificar e controlar a VM compartilhada. Parar um projeto com `down` não desliga a VM, pois outros apps podem usá-la.
-- O encaminhamento implementado nesta versão cobre portas TCP fixas 1024-65535. UDP, intervalos, portas automáticas e bind mounts externos ainda são recusados.
+- O guest cria a rede externa `umbrel_main_network` esperada pelos Compose do Umbrel. Para apps com `app_proxy`, o adapter encontra o container indicado por `APP_HOST`, inicia um proxy TCP dentro da Debian guest com `socat` e encaminha uma porta de loopback Android via QEMU. O gateway e os widgets do Umbrel usam esse endereço local, não o IP privado da rede Docker guest.
+- O encaminhamento implementado nesta versão cobre portas TCP fixas 1024-65535. UDP, intervalos, portas automáticas e bind mounts externos ainda são recusados. A VM instala `socat`; o Termux host precisa do pacote `openssh` para controlar o guest.
 
 ### AINDA NÃO VALIDADO
 - Primeiro boot Debian, instalação do Docker e do QEMU binfmt no S23+; ainda depende de teste real no telefone.
-- Nem todo requisito de host é reproduzível dentro da VM: dispositivos Android/USB, modo de rede host, GPU e permissões específicas continuam incompatíveis.
+- Nem todo requisito de host é reproduzível dentro da VM: dispositivos Android/USB, modo de rede host, GPU e permissões específicas continuam incompatíveis. O Tor do guest usa o gateway QEMU `10.0.2.2` para alcançar o host; a acessibilidade do listener do app gateway nessa rota ainda precisa ser validada no S23+.
 - Ainda não há divisão automática por serviço dentro de um único Compose: apps mistos rodam inteiros na VM-Lab se ao menos um serviço exigir esse runtime. Componentes nativos declarados em `runtimeComponents` seguem o supervisor por componente.
 - Verificar que todos os comandos usados pelo script legado do Umbrel foram cobertos (`config --format json`, `pull`, `up`, `logs`, `rm`, `down`). `docker inspect`, API Docker completa, builds de imagens e outras chamadas fora do subconjunto ainda podem falhar.
 - O catálogo não pode ser marcado como totalmente compatível até que cada app seja testado. CI não substitui o primeiro boot no aparelho.

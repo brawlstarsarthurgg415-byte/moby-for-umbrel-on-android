@@ -48,6 +48,24 @@ func TestPathInsideRequiresDescendant(t *testing.T) {
 	if pathInside(root, filepath.Join(filepath.Dir(root), "private")) { t.Fatal("private sibling must be outside share") }
 }
 
+func TestNewRejectsSymlinkEscapingTermuxHome(t *testing.T) {
+	termuxHome, err := os.UserHomeDir()
+	if err != nil { t.Fatal(err) }
+	parent, err := os.MkdirTemp(termuxHome, ".umbrel-vm-lab-link-test-")
+	if err != nil { t.Fatal(err) }
+	t.Cleanup(func() { _ = os.RemoveAll(parent) })
+	outside := t.TempDir()
+	link := filepath.Join(parent, "share")
+	if err := os.Symlink(outside, link); err != nil { t.Fatal(err) }
+	_, err = New(Config{
+		Root: filepath.Join(t.TempDir(), "lab"),
+		Home: link,
+		ImageURL: defaultImageURL,
+		ImageSHA256: defaultImageSHA,
+	})
+	if err == nil { t.Fatal("expected a symlink escaping Termux HOME to be rejected") }
+}
+
 func TestNewRejectsShareOutsideTermuxHome(t *testing.T) {
 	_, err := New(Config{
 		Root: filepath.Join(t.TempDir(), "lab"),
