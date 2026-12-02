@@ -17,6 +17,9 @@ import (
 
 // Full CLI flow on this machine with a locally built image (no network).
 func TestUpPsDownOffline(t *testing.T) {
+	// CI runs on Linux, but this integration case validates the Android
+	// invocation, which disables PRoot's seccomp accelerator.
+	t.Setenv("PROOT_NO_SECCOMP", "1")
 	bb, err := os.ReadFile("/usr/bin/busybox")
 	if _, e := exec.LookPath("proot"); err != nil || e != nil {
 		t.Skip("needs proot and /usr/bin/busybox")
@@ -34,7 +37,7 @@ func TestUpPsDownOffline(t *testing.T) {
 	layer, _ := l.PutBlob(&buf, "")
 	cfg, _ := l.PutBlob(strings.NewReader(`{"config":{"Env":["FROM_IMAGE=yes"]}}`), "")
 	res, _ := json.Marshal(oci.PullResult{Reference: "test/bb:1", Config: cfg, Layers: []oci.Descriptor{layer}})
-	cache := filepath.Join(data, "images", "test_bb_1.json")
+	cache := filepath.Join(data, "images", safeCacheKey("test/bb:1", "linux/arm64")+".json")
 	_ = os.MkdirAll(filepath.Dir(cache), 0o755)
 	_ = os.WriteFile(cache, res, 0o644)
 
@@ -47,11 +50,8 @@ services:
     image: test/bb:1
     restart: on-failure
     volumes: ["d:/data"]
-    command: ["/bin/busybox","sh","-c","echo $FROM_IMAGE-$MINE > /data/out; while true; do sleep 1; done"]
+    command: ["/bin/busybox","sh","-c","echo started; echo $FROM_IMAGE-$MINE > /data/out; while true; do sleep 1; done"]
     environment: {MINE: ok}
-  vm:
-    image: test/bb:1
-    privileged: true
 `), 0o644)
 
 	bin := filepath.Join(tmp, "tc")
@@ -62,13 +62,32 @@ services:
 		return []string{c, "-f", yml, "-p", "t", "--data", data}
 	}
 	out, _ := exec.Command(bin, args("check")...).CombinedOutput()
-	if !strings.Contains(string(out), "CONFIG-ONLY") || !strings.Contains(string(out), "EMULATE") {
+	if !strings.Contains(string(out), "CONFIG-ONLY") || !strings.Contains(string(out), "PROOT") {
 		t.Fatalf("check output: %s", out)
+	}
+	vmYml := filepath.Join(tmp, "vm.yml")
+	if err := os.WriteFile(vmYml, []byte("services:\n  vm:\n    image: test/bb:1\n    privileged: true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vmCheck, _ := exec.Command(bin, "check", "-f", vmYml, "-p", "vm", "--data", data).CombinedOutput()
+	if !strings.Contains(string(vmCheck), "VM-LAB") {
+		t.Fatalf("kernel-dependent service must be routed to VM Lab: %s", vmCheck)
 	}
 	// docker-style invocation: global flags BEFORE the subcommand
 	rendered, err := exec.Command(bin, "--project-name", "t", "--file", yml, "config").CombinedOutput()
 	if err != nil || !strings.Contains(string(rendered), "image: test/bb:1") {
 		t.Fatalf("config yaml: %v %s", err, rendered)
+	}
+	renderedJSON, err := exec.Command(bin, "-f", yml, "config", "--format", "json").CombinedOutput()
+	if err != nil {
+		t.Fatalf("config json: %v %s", err, renderedJSON)
+	}
+	var renderedConfig map[string]any
+	if err := json.Unmarshal(renderedJSON, &renderedConfig); err != nil {
+		t.Fatalf("config --format json returned invalid JSON: %v (%s)", err, renderedJSON)
+	}
+	if err := exec.Command(bin, args("pull")...).Run(); err != nil {
+		t.Fatalf("pull should reuse the verified local OCI image: %v", err)
 	}
 	imgs, _ := exec.Command(bin, "-f", yml, "config", "--images").CombinedOutput()
 	if !strings.Contains(string(imgs), "test/bb:1") {
@@ -91,18 +110,21 @@ services:
 	}
 	if !ok {
 		_ = up.Process.Kill()
-		t.Fatalf("service did not write volume; output:\n%s", readOut())
+		serviceLog, _ := os.ReadFile(filepath.Join(data, "projects", "t", "logs", "app.log"))
+		state, _ := os.ReadFile(filepath.Join(data, "projects", "t", "state.json"))
+		t.Fatalf("service did not write volume; output:\n%s\nservice log:\n%s\nstate:\n%s", readOut(), serviceLog, state)
 	}
 	time.Sleep(2500 * time.Millisecond) // let state.json refresh
 	ps, _ := exec.Command(bin, args("ps")...).CombinedOutput()
 	if !strings.Contains(string(ps), "app") || !strings.Contains(string(ps), "running") {
 		t.Fatalf("ps: %s", ps)
 	}
-	if !strings.Contains(readOut(), "SKIP  vm") {
-		t.Fatalf("privileged service must be skipped, got:\n%s", readOut())
+	logs, err := exec.Command(bin, args("logs")...).CombinedOutput()
+	if err != nil || !strings.Contains(string(logs), "started") {
+		t.Fatalf("logs: %v %s", err, logs)
 	}
-	if out, err := exec.Command(bin, args("down")...).CombinedOutput(); err != nil {
-		t.Fatalf("down: %v %s", err, out)
+	if out, err := exec.Command(bin, "rm", "--force", "--stop", "-f", yml, "-p", "t", "--data", data).CombinedOutput(); err != nil {
+		t.Fatalf("rm --force --stop: %v %s", err, out)
 	}
 	_ = up.Wait()
 }
