@@ -54,6 +54,7 @@ type opts struct {
 	command string
 	projectDirectory string
 	removeOrphans bool
+	build bool
 	force bool
 	stop bool
 }
@@ -84,6 +85,7 @@ func main() {
 	fs.BoolVar(&o.foreground, "foreground", false, "internal: run detached supervisor in foreground")
 	fs.Bool("build", false, "accepted; image builds are not implemented")
 	fs.BoolVar(&o.removeOrphans, "remove-orphans", false, "remove orphan containers")
+	fs.BoolVar(&o.build, "build", false, "build images before starting")
 	fs.BoolVar(&o.force, "force", false, "accepted for compose rm compatibility")
 	fs.BoolVar(&o.stop, "stop", false, "accepted for compose rm compatibility")
 	fs.Bool("quiet", false, "accepted for pull compatibility")
