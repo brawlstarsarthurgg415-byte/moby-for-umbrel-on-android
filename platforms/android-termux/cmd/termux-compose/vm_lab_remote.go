@@ -148,6 +148,67 @@ func parseVMPort(raw string) (portForward, error) {
 	return result, nil
 }
 
+func appGatewayService(project *compose.Project) (string, int, bool, error) {
+	if project == nil { return "", 0, false, nil }
+	proxy := project.Services["app_proxy"]
+	if proxy == nil { return "", 0, false, nil }
+	host := strings.TrimSpace(proxy.Environment["APP_HOST"])
+	portText := strings.TrimSpace(proxy.Environment["APP_PORT"])
+	if host == "" && portText == "" { return "", 0, false, nil }
+	if host == "" || portText == "" { return "", 0, false, fmt.Errorf("app_proxy must define both APP_HOST and APP_PORT for VM Lab routing") }
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1024 || port > 65535 {
+		return "", 0, false, fmt.Errorf("app_proxy APP_PORT %q must be between 1024 and 65535 for local VM Lab forwarding", portText)
+	}
+	for name, service := range project.Services {
+		if name == host || service.ContainerName == host || service.Hostname == host {
+			return name, port, true, nil
+		}
+	}
+	return "", 0, false, fmt.Errorf("app_proxy APP_HOST %q does not match a Compose service", host)
+}
+
+func hasHostPortMapping(service *compose.Service, port int) bool {
+	for _, raw := range service.Ports {
+		forward, err := parseVMPort(raw)
+		if err == nil && forward.HostPort == port && forward.GuestPort == port && forward.Protocol == "tcp" { return true }
+	}
+	return false
+}
+
+func addAppGatewayPortToDocument(document *yaml.Node, project *compose.Project) error {
+	serviceName, port, enabled, err := appGatewayService(project)
+	if err != nil || !enabled { return err }
+	if len(document.Content) == 0 { return fmt.Errorf("empty Compose document") }
+	root := document.Content[0]
+	var services *yaml.Node
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "services" { services = root.Content[i+1]; break }
+	}
+	if services == nil || services.Kind != yaml.MappingNode { return fmt.Errorf("Compose document has no services mapping") }
+	var target *yaml.Node
+	for i := 0; i+1 < len(services.Content); i += 2 {
+		if services.Content[i].Value == serviceName { target = services.Content[i+1]; break }
+	}
+	if target == nil || target.Kind != yaml.MappingNode { return fmt.Errorf("app_proxy APP_HOST service %q is missing from rendered Compose", serviceName) }
+	if hasHostPortMapping(project.Services[serviceName], port) { return nil }
+	var ports *yaml.Node
+	for i := 0; i+1 < len(target.Content); i += 2 {
+		if target.Content[i].Value == "ports" { ports = target.Content[i+1]; break }
+	}
+	if ports == nil {
+		ports = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+		target.Content = append(target.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "ports"}, ports)
+	} else if ports.Kind == yaml.ScalarNode {
+		previous := ports.Value
+		ports.Kind, ports.Tag, ports.Value = yaml.SequenceNode, "!!seq", ""
+		ports.Content = append(ports.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: previous})
+	}
+	if ports.Kind != yaml.SequenceNode { return fmt.Errorf("service %q ports must be a YAML sequence for VM Lab routing", serviceName) }
+	ports.Content = append(ports.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: fmt.Sprintf("%d:%d", port, port)})
+	return nil
+}
+
 func projectPortForwards(project *compose.Project) ([]portForward, error) {
 	byHost := map[int]portForward{}
 	for _, service := range project.Services {
@@ -159,6 +220,16 @@ func projectPortForwards(project *compose.Project) ([]portForward, error) {
 			}
 			byHost[forward.HostPort] = forward
 		}
+	}
+	if serviceName, port, enabled, err := appGatewayService(project); err != nil {
+		return nil, err
+	} else if enabled {
+		forward := portForward{HostPort: port, GuestPort: port, Protocol: "tcp"}
+		if existing, ok := byHost[port]; ok && existing != forward {
+			return nil, fmt.Errorf("app_proxy port %d conflicts with an existing service port mapping", port)
+		}
+		byHost[port] = forward
+		_ = serviceName
 	}
 	out := make([]portForward, 0, len(byHost))
 	for _, forward := range byHost { out = append(out, forward) }
@@ -248,9 +319,10 @@ func createVMLabComposeFile(o opts, project *compose.Project, home string) (stri
 		if root.Content[i].Value == "services" { services = root.Content[i+1]; break }
 	}
 	if services == nil || services.Kind != yaml.MappingNode { return "", nil, fmt.Errorf("rendered Compose document has no services mapping") }
+	if err := addAppGatewayPortToDocument(&document, project); err != nil { return "", nil, err }
 	for i := 0; i+1 < len(services.Content); {
 		name := services.Content[i].Value
-		if service, ok := project.Services[name]; ok && service.ConfigOnly {
+		if service, ok := project.Services[name]; ok && (service.ConfigOnly || name == "app_proxy") {
 			services.Content = append(services.Content[:i], services.Content[i+2:]...)
 			continue
 		}
