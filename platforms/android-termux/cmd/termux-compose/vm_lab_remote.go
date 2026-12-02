@@ -38,21 +38,26 @@ func savedBackendPath(o opts) string {
 	return filepath.Join(stateDir(o), "backend.json")
 }
 
-func savedVMBackend(o opts) bool {
+func savedBackend(o opts) string {
 	data, err := os.ReadFile(savedBackendPath(o))
-	if err != nil { return false }
+	if err != nil { return "" }
 	var state struct { Backend string `json:"backend"` }
-	return json.Unmarshal(data, &state) == nil && state.Backend == "vm-lab"
+	if json.Unmarshal(data, &state) != nil { return "" }
+	return state.Backend
 }
 
-func saveVMBackend(o opts) error {
+func savedVMBackend(o opts) bool { return savedBackend(o) == "vm-lab" }
+
+func saveBackend(o opts, backend string) error {
 	state := stateDir(o)
 	if err := os.MkdirAll(state, 0700); err != nil { return err }
-	data, _ := json.Marshal(map[string]string{"backend":"vm-lab"})
+	data, _ := json.Marshal(map[string]string{"backend":backend})
 	tmp := savedBackendPath(o)+".tmp"
 	if err := os.WriteFile(tmp, data, 0600); err != nil { return err }
 	return os.Rename(tmp, savedBackendPath(o))
 }
+
+func saveVMBackend(o opts) error { return saveBackend(o, "vm-lab") }
 
 func clearSavedBackend(o opts) {
 	_ = os.Remove(savedBackendPath(o))
