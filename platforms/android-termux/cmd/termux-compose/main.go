@@ -26,6 +26,11 @@ import (
 	"github.com/moby/moby/v2/platforms/android-termux/svc"
 )
 
+func defaultDataDir() string {
+	if value := os.Getenv("UMBREL_COMPOSE_DATA_DIR"); value != "" { return value }
+	return filepath.Join(os.Getenv("HOME"), ".termux-engine")
+}
+
 type multi []string
 
 func (m *multi) String() string     { return strings.Join(*m, ",") }
@@ -64,7 +69,7 @@ func main() {
 	fs.Var(&o.files, "f", "compose file (repeatable)")
 	fs.StringVar(&o.project, "project-name", "umbrel", "project name")
 	fs.StringVar(&o.project, "p", "umbrel", "project name")
-	fs.StringVar(&o.data, "data", filepath.Join(os.Getenv("HOME"), ".termux-engine"), "state directory")
+	fs.StringVar(&o.data, "data", defaultDataDir(), "state directory")
 	fs.StringVar(&o.arch, "platform", "linux/arm64", "image platform")
 	fs.BoolVar(&o.pull, "pull", false, "force pulling images again")
 	// accepted for compatibility with `docker compose up` as used by Umbrel
@@ -385,8 +390,8 @@ func tailLog(data []byte, limit int) []byte {
 
 func cmdLogs(o opts) error {
 	project, loadErr := load(o)
-	if savedVMBackend(o) { return vmLabCompose(o, project, "logs") }
-	if loadErr == nil {
+	if savedBackend(o) == "vm-lab" { return vmLabCompose(o, project, "logs") }
+	if savedBackend(o) != "proot" && loadErr == nil {
 		vmRequired, _, err := projectVMLabReason(o, project)
 		if err != nil { return err }
 		if vmRequired { return vmLabCompose(o, project, "logs") }
@@ -543,6 +548,11 @@ func cmdUp(o opts) error {
 		sup.Stop()
 		return err
 	}
+	if err := saveBackend(o, "proot"); err != nil {
+		sup.Stop()
+		return err
+	}
+	defer clearSavedBackend(o)
 	_ = os.WriteFile(filepath.Join(sd, "engine.pid"), []byte(strconv.Itoa(os.Getpid())), 0o644)
 	defer os.Remove(filepath.Join(sd, "engine.pid"))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -716,12 +726,12 @@ func prepare(o opts, layout *oci.Layout, reg *oci.Registry, prootBin string, fea
 
 func cmdDown(o opts) error {
 	project, loadErr := load(o)
-	if savedVMBackend(o) {
+	if savedBackend(o) == "vm-lab" {
 		if err := vmLabCompose(o, project, o.command); err != nil { return err }
 		clearSavedBackend(o)
 		return nil
 	}
-	if loadErr == nil {
+	if savedBackend(o) != "proot" && loadErr == nil {
 		vmRequired, _, err := projectVMLabReason(o, project)
 		if err != nil { return err }
 		if vmRequired {
@@ -741,6 +751,7 @@ func cmdDown(o opts) error {
 	for i := 0; i < 300; i++ {
 		if !alive(pid) {
 			fmt.Println("stopped")
+			clearSavedBackend(o)
 			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -750,8 +761,8 @@ func cmdDown(o opts) error {
 
 func cmdPs(o opts) error {
 	project, loadErr := load(o)
-	if savedVMBackend(o) { return vmLabCompose(o, project, "ps") }
-	if loadErr == nil {
+	if savedBackend(o) == "vm-lab" { return vmLabCompose(o, project, "ps") }
+	if savedBackend(o) != "proot" && loadErr == nil {
 		vmRequired, _, err := projectVMLabReason(o, project)
 		if err != nil { return err }
 		if vmRequired { return vmLabCompose(o, project, "ps") }
