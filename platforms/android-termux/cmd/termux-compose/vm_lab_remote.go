@@ -154,23 +154,42 @@ func parseVMPort(raw string) (portForward, error) {
 }
 
 func appGatewayService(project *compose.Project) (string, int, bool, error) {
-	if project == nil { return "", 0, false, nil }
-	proxy := project.Services["app_proxy"]
-	if proxy == nil { return "", 0, false, nil }
-	host := strings.TrimSpace(proxy.Environment["APP_HOST"])
-	portText := strings.TrimSpace(proxy.Environment["APP_PORT"])
-	if host == "" && portText == "" { return "", 0, false, nil }
-	if host == "" || portText == "" { return "", 0, false, fmt.Errorf("app_proxy must define both APP_HOST and APP_PORT for VM Lab routing") }
-	port, err := strconv.Atoi(portText)
-	if err != nil || port < 1024 || port > 65535 {
-		return "", 0, false, fmt.Errorf("app_proxy APP_PORT %q must be between 1024 and 65535 for local VM Lab forwarding", portText)
-	}
-	for name := range project.Services {
-		if name == host {
-			return name, port, true, nil
+	var host, portText string
+	// app-script renders the app_proxy marker into app-gateway.json and removes
+	// that marker from the runtime Compose files passed to this adapter.
+	if appDataDirectory := os.Getenv("APP_DATA_DIR"); appDataDirectory != "" {
+		if data, err := os.ReadFile(filepath.Join(appDataDirectory, "app-gateway.json")); err == nil {
+			var values map[string]any
+			if err := json.Unmarshal(data, &values); err != nil { return "", 0, false, fmt.Errorf("read app-gateway.json: %w", err) }
+			if value, ok := values["APP_HOST"]; ok { host = strings.TrimSpace(fmt.Sprint(value)) }
+			if value, ok := values["APP_PORT"]; ok { portText = strings.TrimSpace(fmt.Sprint(value)) }
+		} else if !os.IsNotExist(err) {
+			return "", 0, false, fmt.Errorf("read app-gateway.json: %w", err)
 		}
 	}
-	return "", 0, false, fmt.Errorf("app_proxy APP_HOST %q does not match a Compose service", host)
+	// Unit tests and standalone Compose projects can still declare app_proxy
+	// directly, without going through Umbrel's app-script renderer.
+	if host == "" && portText == "" && project != nil {
+		if proxy := project.Services["app_proxy"]; proxy != nil {
+			host = strings.TrimSpace(proxy.Environment["APP_HOST"])
+			portText = strings.TrimSpace(proxy.Environment["APP_PORT"])
+		}
+	}
+	if host == "" && portText == "" { return "", 0, false, nil }
+	if host == "" || portText == "" { return "", 0, false, fmt.Errorf("app gateway config must define both APP_HOST and APP_PORT for VM Lab routing") }
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1024 || port > 65535 {
+		return "", 0, false, fmt.Errorf("app gateway APP_PORT %q must be between 1024 and 65535 for local VM Lab forwarding", portText)
+	}
+	if host == "127.0.0.1" || host == "localhost" {
+		return "", 0, false, fmt.Errorf("app gateway APP_HOST %q is a host-loopback target, not a guest Compose service", host)
+	}
+	if project != nil {
+		for name := range project.Services {
+			if name == host { return name, port, true, nil }
+		}
+	}
+	return "", 0, false, fmt.Errorf("app gateway APP_HOST %q does not match a Compose service", host)
 }
 
 func hasHostPortMapping(service *compose.Service, port int) bool {
