@@ -35,8 +35,9 @@ type Service struct {
 }
 
 type Project struct {
-	Name     string
-	Services map[string]*Service
+	Name        string
+	Services    map[string]*Service
+	Unsupported []string
 }
 
 var known = map[string]bool{
@@ -183,16 +184,23 @@ func Parse(data []byte, env map[string]string) (*Project, error) {
 	p := &Project{Services: map[string]*Service{}}
 	top := root.Content[0]
 	for i := 0; i+1 < len(top.Content); i += 2 {
-		if top.Content[i].Value != "services" {
-			continue
-		}
-		sv := top.Content[i+1]
-		for j := 0; j+1 < len(sv.Content); j += 2 {
-			s, err := parseService(sv.Content[j].Value, sv.Content[j+1], env)
-			if err != nil {
-				return nil, err
+		key, value := top.Content[i].Value, top.Content[i+1]
+		switch key {
+		case "services":
+			sv := value
+			for j := 0; j+1 < len(sv.Content); j += 2 {
+				s, err := parseService(sv.Content[j].Value, sv.Content[j+1], env)
+				if err != nil { return nil, err }
+				p.Services[s.Name] = s
 			}
-			p.Services[s.Name] = s
+		case "name", "version":
+			// Metadata does not affect the PRoot runtime planner.
+		default:
+			if strings.HasPrefix(key, "x-") { continue }
+			if (key == "volumes" || key == "networks" || key == "configs" || key == "secrets") && value.Kind == yaml.MappingNode && len(value.Content) == 0 {
+				continue
+			}
+			p.Unsupported = append(p.Unsupported, key)
 		}
 	}
 	if len(p.Services) == 0 {
@@ -232,6 +240,7 @@ func parseService(name string, n *yaml.Node, env map[string]string) (*Service, e
 			if longForm { s.Unsupported = append(s.Unsupported, "long-form volumes") }
 		case "depends_on":
 			if v.Kind == yaml.MappingNode {
+				s.Unsupported = append(s.Unsupported, "long-form depends_on")
 				for j := 0; j+1 < len(v.Content); j += 2 {
 					s.DependsOn = append(s.DependsOn, v.Content[j].Value)
 				}
@@ -258,7 +267,7 @@ func parseService(name string, n *yaml.Node, env map[string]string) (*Service, e
 		case "platform":
 			s.Platform = v.Value
 		}
-		if !known[k] {
+		if !known[k] && !strings.HasPrefix(k, "x-") {
 			s.Unsupported = append(s.Unsupported, k)
 		}
 	}
