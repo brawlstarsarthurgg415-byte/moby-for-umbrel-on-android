@@ -50,12 +50,6 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	go func() {
-		if err := lab.Start(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("VM Lab is unavailable: %v", err)
-		}
-	}()
-
 	server := &http.Server{
 		Addr:              *addr,
 		Handler:           lab.Handler(),
@@ -63,7 +57,7 @@ func main() {
 	}
 	serverErr := make(chan error, 1)
 	go func() {
-		log.Printf("VM Lab supervisor started; HTTP control and Docker API proxy listen on %s", *addr)
+		log.Printf("VM Lab supervisor started lazily; control API and Docker proxy listen on %s", *addr)
 		serverErr <- server.ListenAndServe()
 	}()
 
