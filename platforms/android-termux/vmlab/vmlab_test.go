@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,6 +22,25 @@ func testLab(t *testing.T) *Lab {
 		t.Fatal(err)
 	}
 	return lab
+}
+
+func TestNewRefusesToShareEntireTermuxHome(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil { t.Fatal(err) }
+	_, err = New(Config{
+		Root: filepath.Join(t.TempDir(), "lab"),
+		Home: home,
+		ImageURL: defaultImageURL,
+		ImageSHA256: defaultImageSHA,
+	})
+	if err == nil { t.Fatal("expected the entire Termux home to be rejected as a VM share") }
+}
+
+func TestPathInsideRequiresDescendant(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "umbrel-data")
+	child := filepath.Join(root, "app-data", "example")
+	if !pathInside(root, child) { t.Fatal("expected child path inside share") }
+	if pathInside(root, filepath.Join(filepath.Dir(root), "private")) { t.Fatal("private sibling must be outside share") }
 }
 
 func TestNewRejectsUnsafeImageSourceAndDigest(t *testing.T) {
@@ -46,7 +66,7 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 		"docker-compose",
 		"docker.service.d/10-vm-lab.conf",
 		"tcp://0.0.0.0:2375",
-		"termuxhome /mnt/termuxhome 9p",
+		"termuxhome " + lab.cfg.Home + " 9p",
 		"systemctl, enable, --now, docker",
 	} {
 		if !strings.Contains(userData, expected) {

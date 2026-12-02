@@ -50,9 +50,14 @@ Parar: `termux-compose down -p NOME`. Estado em `~/.termux-engine`.
 - Tudo acima rodando no Termux. Riscos conhecidos: resolução de DNS de binário Go no Android; versão do PRoot do Termux; encerramento de processos em segundo plano pelo Android; pull real do Docker Hub (sem acesso de registry no ambiente de desenvolvimento — só testado contra registry falso).
 - Rodar o `umbreld` (Node) e instalar apps da loja do Umbrel.
 
-### AINDA NÃO IMPLEMENTADO (ordem sugerida)
-1. **Socket compatível com a API do Docker** (o umbreld usa dockerode: `listContainers`, `getContainer`, `getImage`, `listImages`, `pull`). O `engine` tem parte da API mas não está ligado ao `termux-compose`.
-2. Camada de VM (QEMU + Alpine + Docker real) para os serviços EMULATE.
-3. Espera por `depends_on: condition` e `healthcheck` (hoje só ordem de início).
-4. Encaminhador TCP em espaço de usuário para remapear portas.
-5. Testes de memória e de bateria no aparelho.
+### VM LAB COMPARTILHADA (implementação experimental)
+- Serviços Compose classificados como ADAPT ou EMULATE são encaminhados como um projeto inteiro para uma Debian 13 ARM64 persistente, executada por QEMU TCG.
+- A VM instala Docker Engine e Docker Compose v2; a execução remota usa SSH local com chave dedicada. Disco, PID, hora de início e encaminhamentos de porta são persistidos, permitindo reutilizar a VM entre chamadas do CLI.
+- A VM recebe apenas o diretório `UMBREL_DATA_DIR` (por padrão `~/umbrel-data`), nunca todo o `$HOME`. Arquivos Compose e bind mounts fora desse diretório são recusados, com exceção do socket Docker dentro do guest.
+- O comando `termux-compose vm-lab status|start|stop` permite verificar e controlar a VM compartilhada. Parar um projeto com `down` não desliga a VM, pois outros apps podem usá-la.
+- O encaminhamento implementado nesta versão cobre portas TCP fixas 1024-65535. UDP, intervalos, portas automáticas e bind mounts externos ainda são recusados.
+
+### AINDA NÃO VALIDADO
+- Primeiro boot Debian, instalação do Docker e do QEMU binfmt no S23+; ainda depende de teste real no telefone.
+- Nem todo requisito de host é reproduzível dentro da VM: dispositivos Android/USB, modo de rede host, GPU e permissões específicas continuam incompatíveis.
+- O catálogo não pode ser marcado como totalmente compatível até que cada app seja testado. CI não substitui o primeiro boot no aparelho.

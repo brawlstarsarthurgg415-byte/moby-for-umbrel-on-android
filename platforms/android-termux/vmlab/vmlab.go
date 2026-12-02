@@ -74,6 +74,7 @@ type Lab struct {
 	started time.Time
 	forwards map[int]int
 	qmpPath string
+	forwardPath string
 	pidPath string
 	startedPath string
 	lockPath string
@@ -131,16 +132,23 @@ func New(cfg Config) (*Lab, error) {
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		http.Error(w, "VM Lab Docker guest is not ready: "+err.Error(), http.StatusServiceUnavailable)
 	}
-	return &Lab{
+	lab := &Lab{
 		cfg: cfg,
 		forwards: make(map[int]int),
 		dockerProxy: proxy,
 		qmpPath: filepath.Join(root, "runtime", "qmp.sock"),
+		forwardPath: filepath.Join(root, "runtime", "forwards.json"),
 		pidPath: filepath.Join(root, "runtime", "qemu.pid"),
 		startedPath: filepath.Join(root, "runtime", "started-at"),
 		lockPath: filepath.Join(root, "runtime", "vm-lab.lock"),
 		serialPath: filepath.Join(root, "logs", "guest-serial.log"),
-	}, nil
+	}
+	if data, readErr := os.ReadFile(lab.forwardPath); readErr == nil {
+		if err := json.Unmarshal(data, &lab.forwards); err != nil {
+			return nil, fmt.Errorf("read VM Lab port-forward state: %w", err)
+		}
+	}
+	return lab, nil
 }
 
 func (l *Lab) withProcessLock() (func(), error) {
@@ -319,6 +327,7 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"packages:",
 		"  - docker.io",
 		"  - docker-compose",
+		"  - qemu-user-binfmt",
 		"  - openssh-server",
 		"  - rsync",
 		"write_files:",
@@ -514,6 +523,10 @@ func (l *Lab) startGuest(ctx context.Context) error {
 		_ = l.Stop(context.Background())
 		return err
 	}
+	if err := l.restoreForwards(); err != nil {
+		_ = l.Stop(context.Background())
+		return err
+	}
 	l.mu.Lock()
 	l.ready = true
 	l.lastErr = nil
@@ -563,7 +576,7 @@ func tcpReady(address string, timeout time.Duration) bool {
 
 func (l *Lab) Ready() bool {
 	pid:=l.readPID()
-	return l.guestProcessAlive(pid) && l.dockerAPIReady()
+	return l.guestProcessAlive(pid) && l.dockerAPIReady() && tcpReady("127.0.0.1:2222", time.Second)
 }
 
 func (l *Lab) Status() Status {
@@ -695,30 +708,82 @@ func readQMPReply(decoder *json.Decoder) error {
 	}
 }
 
+func (l *Lab) persistForwardsLocked() error {
+	data, err := json.Marshal(l.forwards)
+	if err != nil { return err }
+	tmp := l.forwardPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil { return err }
+	if err := os.Rename(tmp, l.forwardPath); err != nil { _ = os.Remove(tmp); return err }
+	return nil
+}
+
+func (l *Lab) restoreForwards() error {
+	l.mu.RLock()
+	forwards := make(map[int]int, len(l.forwards))
+	for host, guest := range l.forwards { forwards[host] = guest }
+	l.mu.RUnlock()
+	for host, guest := range forwards {
+		command := fmt.Sprintf("hostfwd_add net0 tcp:127.0.0.1:%d-:%d", host, guest)
+		if err := l.qmpCommand("human-monitor-command", map[string]any{"command-line": command}); err != nil {
+			return fmt.Errorf("restore VM Lab port forward %d:%d: %w", host, guest, err)
+		}
+	}
+	return nil
+}
+
 func (l *Lab) AddForward(hostPort, guestPort int, protocol string) error {
 	if hostPort < 1024 || hostPort > 65535 || guestPort < 1 || guestPort > 65535 {
 		return errors.New("VM Lab forwarded ports must use host ports 1024-65535 and guest ports 1-65535")
 	}
 	if protocol == "" { protocol = "tcp" }
 	if protocol != "tcp" && protocol != "udp" { return errors.New("VM Lab only supports TCP and UDP port forwarding") }
+	if protocol != "tcp" { return errors.New("persistent VM Lab forwarding currently supports TCP only") }
 	if hostPort == 2222 || hostPort == 2376 || hostPort == 2375 { return errors.New("VM Lab host port is reserved for its control channels") }
+	release, err := l.withProcessLock()
+	if err != nil { return err }
+	defer release()
+	if !l.Ready() { return errors.New("VM Lab guest is not ready") }
 	l.mu.RLock()
 	existing, ok := l.forwards[hostPort]
-	ready := l.ready
 	l.mu.RUnlock()
-	if !ready { return errors.New("VM Lab guest is not ready") }
 	if ok {
 		if existing == guestPort { return nil }
 		return fmt.Errorf("VM Lab host port %d is already forwarded to guest port %d", hostPort, existing)
 	}
-	command := fmt.Sprintf("hostfwd_add net0 %s:127.0.0.1:%d-:%d", protocol, hostPort, guestPort)
+	command := fmt.Sprintf("hostfwd_add net0 tcp:127.0.0.1:%d-:%d", hostPort, guestPort)
 	if err := l.qmpCommand("human-monitor-command", map[string]any{"command-line": command}); err != nil {
 		return fmt.Errorf("add VM Lab port forward %d:%d: %w", hostPort, guestPort, err)
 	}
 	l.mu.Lock()
 	l.forwards[hostPort] = guestPort
+	persistErr := l.persistForwardsLocked()
+	if persistErr != nil { delete(l.forwards, hostPort) }
 	l.mu.Unlock()
+	if persistErr != nil {
+		_ = l.qmpCommand("human-monitor-command", map[string]any{"command-line": fmt.Sprintf("hostfwd_remove net0 tcp:127.0.0.1:%d", hostPort)})
+		return fmt.Errorf("persist VM Lab port forward: %w", persistErr)
+	}
 	return nil
+}
+
+func (l *Lab) RemoveForward(hostPort int) error {
+	release, err := l.withProcessLock()
+	if err != nil { return err }
+	defer release()
+	l.mu.RLock()
+	_, exists := l.forwards[hostPort]
+	l.mu.RUnlock()
+	if !exists { return nil }
+	if !l.Ready() { return errors.New("VM Lab guest is not ready") }
+	command := fmt.Sprintf("hostfwd_remove net0 tcp:127.0.0.1:%d", hostPort)
+	if err := l.qmpCommand("human-monitor-command", map[string]any{"command-line": command}); err != nil {
+		return fmt.Errorf("remove VM Lab port forward %d: %w", hostPort, err)
+	}
+	l.mu.Lock()
+	delete(l.forwards, hostPort)
+	persistErr := l.persistForwardsLocked()
+	l.mu.Unlock()
+	return persistErr
 }
 
 func (l *Lab) Handler() http.Handler {

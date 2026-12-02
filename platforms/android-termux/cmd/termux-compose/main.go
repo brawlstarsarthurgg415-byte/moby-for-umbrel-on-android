@@ -224,6 +224,41 @@ func vmLabHostPort(spec string) (int, string, error) {
 	return port, protocol, nil
 }
 
+func withinDirectory(root, candidate string) bool {
+	relative, err := filepath.Rel(root, candidate)
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) && !filepath.IsAbs(relative)
+}
+
+func validateVMLabVolumeSources(p *compose.Project, shareDirectory, projectDirectory string) error {
+	share, err := filepath.Abs(shareDirectory)
+	if err != nil { return err }
+	for _, service := range p.Services {
+		if service.ConfigOnly { continue }
+		for _, volume := range service.Volumes {
+			parts := strings.SplitN(volume, ":", 2)
+			if len(parts) < 2 { continue }
+			source := parts[0]
+			if source == "/var/run/docker.sock" { continue }
+			isBind := filepath.IsAbs(source) || strings.HasPrefix(source, ".") || strings.Contains(source, string(filepath.Separator))
+			if !isBind { continue }
+			candidate := source
+			if !filepath.IsAbs(candidate) { candidate = filepath.Join(projectDirectory, candidate) }
+			candidate, err = filepath.Abs(candidate)
+			if err != nil { return err }
+			resolved := candidate
+			if value, resolveErr := filepath.EvalSymlinks(candidate); resolveErr == nil {
+				resolved = value
+			} else if parent, parentErr := filepath.EvalSymlinks(filepath.Dir(candidate)); parentErr == nil {
+				resolved = filepath.Join(parent, filepath.Base(candidate))
+			}
+			if !withinDirectory(share, resolved) {
+				return fmt.Errorf("service %s bind mount %q is outside the shared Umbrel data directory; VM Lab will not expose arbitrary Termux files", service.Name, source)
+			}
+		}
+	}
+	return nil
+}
+
 func runVMLabCompose(o opts, p *compose.Project, action string) error {
 	lab, err := newVMLab(o)
 	if err != nil { return err }
@@ -252,11 +287,28 @@ func runVMLabCompose(o opts, p *compose.Project, action string) error {
 	}
 	projectDir, err := os.Getwd()
 	if err != nil { return err }
+	shareDirectory := os.Getenv("UMBREL_DATA_DIR")
+	if shareDirectory == "" {
+		home, homeErr := os.UserHomeDir()
+		if homeErr != nil { return homeErr }
+		shareDirectory = filepath.Join(home, "umbrel-data")
+	}
+	if err := validateVMLabVolumeSources(p, shareDirectory, projectDir); err != nil { return err }
 	args := []string{action}
 	if action == "up" && o.detach { args = append(args, "-d") }
 	output, err := lab.RunCompose(ctx, projectDir, o.project, o.files, vmLabEnvironment(), args)
 	if len(output) > 0 { _, _ = os.Stdout.Write(output) }
 	if err != nil { return err }
+	if action == "down" {
+		for _, service := range p.Services {
+			for _, spec := range service.Ports {
+				port, _, parseErr := vmLabHostPort(spec)
+				if parseErr == nil {
+					if removeErr := lab.RemoveForward(port); removeErr != nil { return removeErr }
+				}
+			}
+		}
+	}
 	_ = os.MkdirAll(stateDir(o), 0700)
 	_ = os.WriteFile(filepath.Join(stateDir(o), "vm-lab-project"), []byte("shared-vm-lab\n"), 0600)
 	return nil

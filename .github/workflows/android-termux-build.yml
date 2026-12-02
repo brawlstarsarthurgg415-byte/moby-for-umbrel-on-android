@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - android-termux
+      - feature/android-vm-lab-compose-integration
     paths:
       - 'cmd/dockerd/**'
       - 'daemon/**'
@@ -26,7 +27,7 @@ jobs:
       - name: Checkout adaptation branch
         uses: actions/checkout@v4
         with:
-          ref: android-termux
+          ref: ${{ github.head_ref || github.ref_name }}
 
       - name: Set up Go from go.mod
         uses: actions/setup-go@v5
@@ -42,14 +43,15 @@ jobs:
       - name: Check formatting, shell syntax, and compatibility policy
         run: |
           bash -n platforms/android-termux/probe.sh platforms/android-termux/stack-audit.sh
-          gofmt -w platforms/android-termux/engine/*.go platforms/android-termux/vmlab/*.go platforms/android-termux/cmd/termux-engine/*.go platforms/android-termux/cmd/oci-pull/*.go platforms/android-termux/oci/*.go platforms/android-termux/appcompat/*.go platforms/android-termux/cmd/app-compat-probe/*.go
-          test -z "$(gofmt -l platforms/android-termux/compat/*.go platforms/android-termux/cmd/compat-probe/*.go platforms/android-termux/engine/*.go platforms/android-termux/vmlab/*.go platforms/android-termux/cmd/termux-engine/*.go platforms/android-termux/cmd/oci-pull/*.go platforms/android-termux/oci/*.go platforms/android-termux/appcompat/*.go platforms/android-termux/cmd/app-compat-probe/*.go)"
+          gofmt -w platforms/android-termux/engine/*.go platforms/android-termux/vmlab/*.go platforms/android-termux/cmd/termux-engine/*.go platforms/android-termux/cmd/termux-compose/*.go platforms/android-termux/cmd/oci-pull/*.go platforms/android-termux/oci/*.go platforms/android-termux/appcompat/*.go platforms/android-termux/cmd/app-compat-probe/*.go
+          test -z "$(gofmt -l platforms/android-termux/compat/*.go platforms/android-termux/cmd/compat-probe/*.go platforms/android-termux/engine/*.go platforms/android-termux/vmlab/*.go platforms/android-termux/cmd/termux-engine/*.go platforms/android-termux/cmd/termux-compose/*.go platforms/android-termux/cmd/oci-pull/*.go platforms/android-termux/oci/*.go platforms/android-termux/appcompat/*.go platforms/android-termux/cmd/app-compat-probe/*.go)"
           go test ./platforms/android-termux/compat
           go test ./platforms/android-termux/appcompat
           go test ./platforms/android-termux/engine
           go test ./platforms/android-termux/vmlab
           go test ./platforms/android-termux/oci
           go test ./platforms/android-termux/cmd/termux-engine
+          go test ./platforms/android-termux/cmd/termux-compose
           go test ./platforms/android-termux/cmd/oci-pull
           go test ./platforms/android-termux/cmd/app-compat-probe
 
@@ -81,11 +83,12 @@ jobs:
           go build -v -trimpath -o dist/android-app-compat-probe ./platforms/android-termux/cmd/app-compat-probe
           go build -v -trimpath -o dist/termux-engine-android-arm64 ./platforms/android-termux/cmd/termux-engine
           go build -v -trimpath -o dist/tme-oci-pull-android-arm64 ./platforms/android-termux/cmd/oci-pull
+          go build -v -trimpath -o dist/termux-compose-android-arm64 ./platforms/android-termux/cmd/termux-compose
 
       - name: Record binary metadata
         run: |
-          file dist/dockerd-android-arm64 dist/android-compat-probe dist/android-app-compat-probe dist/termux-engine-android-arm64 dist/tme-oci-pull-android-arm64
-          ls -lh dist/dockerd-android-arm64 dist/android-compat-probe dist/android-app-compat-probe dist/termux-engine-android-arm64 dist/tme-oci-pull-android-arm64
+          file dist/dockerd-android-arm64 dist/android-compat-probe dist/android-app-compat-probe dist/termux-engine-android-arm64 dist/tme-oci-pull-android-arm64 dist/termux-compose-android-arm64
+          ls -lh dist/dockerd-android-arm64 dist/android-compat-probe dist/android-app-compat-probe dist/termux-engine-android-arm64 dist/tme-oci-pull-android-arm64 dist/termux-compose-android-arm64
 
       - name: Upload Android ARM64 candidates
         uses: actions/upload-artifact@v4
@@ -97,6 +100,7 @@ jobs:
             dist/android-app-compat-probe
             dist/termux-engine-android-arm64
             dist/tme-oci-pull-android-arm64
+            dist/termux-compose-android-arm64
             platforms/android-termux/engine/README.md
             platforms/android-termux/oci/README.md
             platforms/android-termux/probe.sh
