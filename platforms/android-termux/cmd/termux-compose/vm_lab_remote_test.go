@@ -1,11 +1,9 @@
 package main
 
 import (
-	"path/filepath"
 	"os"
+	"path/filepath"
 	"strings"
-
-	"github.com/moby/moby/v2/platforms/android-termux/compose"
 	"testing"
 
 	"github.com/moby/moby/v2/platforms/android-termux/compose"
