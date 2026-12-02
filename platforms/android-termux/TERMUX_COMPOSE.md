@@ -17,10 +17,12 @@ The planner evaluates each service independently:
 | Linux AMD64 userspace | OCI AMD64 rootfs launched through PRoot + `qemu-x86_64` when installed | QEMU user-mode translates userspace instructions; it does not boot another kernel |
 | VM Lab required | A service needing a real guest kernel or Docker socket/device/privileged features | Classification exists; automatic VM Lab provisioning and Docker-in-guest routing are **not enabled yet** |
 
-The CLI's legacy `NATIVE` classifier label means "no extra kernel feature was
-detected". The actual Compose runner still uses PRoot for an OCI Linux rootfs.
-Do not interpret that label as an Android/Bionic native executable or as
-container isolation.
+The Compose report uses `PROOT` for an OCI Linux ARM64 rootfs, and
+`QEMU-USER` for an OCI Linux AMD64 rootfs translated with `qemu-x86_64`.
+These are Linux userspace execution paths, not Android/Bionic-native app
+execution and not container isolation. The separate Umbrel
+`runtimeComponents` contract can launch explicitly declared
+`native-termux` components directly as Termux processes.
 
 ## Current CLI subset
 
