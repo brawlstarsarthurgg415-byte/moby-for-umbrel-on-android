@@ -3,7 +3,11 @@ name: Android Termux tools
 on:
   workflow_dispatch:
   push:
-    branches: [android-termux]
+    branches: [android-termux, 'feature/**', 'fix/**']
+    paths:
+      - 'platforms/android-termux/**'
+      - '.github/workflows/android-termux-tools.yml'
+  pull_request:
     paths:
       - 'platforms/android-termux/**'
       - '.github/workflows/android-termux-tools.yml'
@@ -17,8 +21,6 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: android-termux
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
