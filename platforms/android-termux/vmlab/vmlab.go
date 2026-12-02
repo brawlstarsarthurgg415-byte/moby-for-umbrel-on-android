@@ -69,6 +69,7 @@ type Lab struct {
 	done chan struct{}
 	ready bool
 	starting bool
+	startDone chan struct{}
 	lastErr error
 	started time.Time
 	forwards map[int]int
@@ -368,8 +369,24 @@ func (l *Lab) qemuArguments(code, vars, overlay, seedURL string) []string {
 func (l *Lab) Start(ctx context.Context) error {
 	l.mu.Lock()
 	if l.ready { l.mu.Unlock(); return nil }
-	if l.starting { l.mu.Unlock(); return errors.New("VM Lab is already starting") }
+	if l.starting {
+		done := l.startDone
+		l.mu.Unlock()
+		select {
+		case <-done:
+			l.mu.RLock()
+			ready, lastErr := l.ready, l.lastErr
+			l.mu.RUnlock()
+			if ready { return nil }
+			if lastErr != nil { return lastErr }
+			return errors.New("VM Lab startup ended without a ready guest")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	l.starting = true
+	l.startDone = make(chan struct{})
+	done := l.startDone
 	l.lastErr = nil
 	l.mu.Unlock()
 
@@ -377,6 +394,8 @@ func (l *Lab) Start(ctx context.Context) error {
 	l.mu.Lock()
 	l.starting = false
 	if err != nil { l.lastErr = err; l.ready = false }
+	close(done)
+	l.startDone = nil
 	l.mu.Unlock()
 	return err
 }
@@ -607,6 +626,14 @@ func (l *Lab) Handler() http.Handler {
 		writeJSON(w, code, status)
 	})
 	mux.HandleFunc("/vm-lab/status", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, http.StatusOK, l.Status()) })
+	mux.HandleFunc("/vm-lab/start", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost { http.Error(w, "method not allowed", http.StatusMethodNotAllowed); return }
+		if err := l.Start(r.Context()); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": err.Error(), "status": l.Status()})
+			return
+		}
+		writeJSON(w, http.StatusOK, l.Status())
+	})
 	mux.HandleFunc("/vm-lab/forward", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost { http.Error(w, "method not allowed", http.StatusMethodNotAllowed); return }
 		var input struct {
