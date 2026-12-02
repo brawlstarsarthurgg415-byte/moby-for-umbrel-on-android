@@ -34,7 +34,7 @@ func TestUpPsDownOffline(t *testing.T) {
 	layer, _ := l.PutBlob(&buf, "")
 	cfg, _ := l.PutBlob(strings.NewReader(`{"config":{"Env":["FROM_IMAGE=yes"]}}`), "")
 	res, _ := json.Marshal(oci.PullResult{Reference: "test/bb:1", Config: cfg, Layers: []oci.Descriptor{layer}})
-	cache := filepath.Join(data, "images", "test_bb_1.json")
+	cache := filepath.Join(data, "images", safeCacheKey("test/bb:1", "linux/arm64")+".json")
 	_ = os.MkdirAll(filepath.Dir(cache), 0o755)
 	_ = os.WriteFile(cache, res, 0o644)
 
