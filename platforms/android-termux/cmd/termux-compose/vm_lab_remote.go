@@ -165,7 +165,7 @@ func appGatewayService(project *compose.Project) (string, int, bool, error) {
 	if err != nil || port < 1024 || port > 65535 {
 		return "", 0, false, fmt.Errorf("app_proxy APP_PORT %q must be between 1024 and 65535 for local VM Lab forwarding", portText)
 	}
-	for name, service := range project.Services {
+	for name := range project.Services {
 		if name == host {
 			return name, port, true, nil
 		}
@@ -226,7 +226,7 @@ func projectPortForwards(project *compose.Project) ([]portForward, error) {
 			byHost[forward.HostPort] = forward
 		}
 	}
-	if serviceName, port, enabled, err := appGatewayService(project); err != nil {
+	if _, port, enabled, err := appGatewayService(project); err != nil {
 		return nil, err
 	} else if enabled {
 		forward := portForward{HostPort: port, GuestPort: port, Protocol: "tcp"}
@@ -234,7 +234,6 @@ func projectPortForwards(project *compose.Project) ([]portForward, error) {
 			return nil, fmt.Errorf("app_proxy port %d conflicts with an existing service port mapping", port)
 		}
 		byHost[port] = forward
-		_ = serviceName
 	}
 	out := make([]portForward, 0, len(byHost))
 	for _, forward := range byHost { out = append(out, forward) }
