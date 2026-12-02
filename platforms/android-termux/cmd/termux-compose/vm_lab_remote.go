@@ -1,0 +1,284 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/moby/moby/v2/platforms/android-termux/compose"
+)
+
+const vmLabAPI = "http://127.0.0.1:2375"
+
+type portForward struct {
+	HostPort int `json:"hostPort"`
+	GuestPort int `json:"guestPort"`
+	Protocol string `json:"protocol"`
+}
+
+func vmLabEngineRoot() string {
+	if root := os.Getenv("UMBREL_ENGINE_DATA_DIR"); root != "" {
+		return root
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".local", "share", "termux-engine")
+}
+
+func savedBackendPath(o opts) string {
+	return filepath.Join(stateDir(o), "backend.json")
+}
+
+func savedVMBackend(o opts) bool {
+	data, err := os.ReadFile(savedBackendPath(o))
+	if err != nil { return false }
+	var state struct { Backend string `json:"backend"` }
+	return json.Unmarshal(data, &state) == nil && state.Backend == "vm-lab"
+}
+
+func saveVMBackend(o opts) error {
+	state := stateDir(o)
+	if err := os.MkdirAll(state, 0700); err != nil { return err }
+	data, _ := json.Marshal(map[string]string{"backend":"vm-lab"})
+	tmp := savedBackendPath(o)+".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil { return err }
+	return os.Rename(tmp, savedBackendPath(o))
+}
+
+func clearSavedBackend(o opts) {
+	_ = os.Remove(savedBackendPath(o))
+}
+
+func serviceNeedsVMLab(service *compose.Service, platform string, qemuX86Available bool) (bool, string, error) {
+	if len(service.Devices) > 0 {
+		return false, "", fmt.Errorf("service %q requests Android host devices; VM Lab does not pass physical phone devices into the guest", service.Name)
+	}
+	if service.Privileged { return true, "privileged mode requires a guest kernel", nil }
+	for _, volume := range service.Volumes {
+		source, _, _ := strings.Cut(volume, ":")
+		if strings.Contains(source, "docker.sock") { return true, "Docker socket is provided by the VM Lab guest", nil }
+	}
+	if len(service.Unsupported) > 0 { return true, "Compose fields handled by Docker Compose in VM Lab: "+strings.Join(service.Unsupported, ", "), nil }
+	if service.Build { return true, "image build requires the guest Docker builder", nil }
+	if len(service.Ports) > 0 { return true, "published ports require VM Lab port forwarding", nil }
+	if service.NetworkMode != "" && service.NetworkMode != "default" { return true, "custom network mode requires the guest Linux network stack", nil }
+	if service.User != "" { return true, "container user switching is handled by Docker inside VM Lab", nil }
+	if len(service.CapAdd) > 0 { return true, "Linux capabilities are handled by Docker inside VM Lab", nil }
+	if platform == "linux/amd64" && !qemuX86Available { return true, "foreign architecture requires guest binfmt/QEMU support", nil }
+	verdict := compose.Classify(service)
+	if verdict.Tier == compose.Adapt || verdict.Tier == compose.Emulate {
+		return true, strings.Join(verdict.Reasons, "; "), nil
+	}
+	return false, "", nil
+}
+
+// projectVMLabReason routes an entire Compose project as one unit if any
+// service needs guest-kernel or full Docker Compose behavior. Splitting a
+// dependency graph across host PRoot and guest Docker would break service DNS.
+func projectVMLabReason(o opts, project *compose.Project) (bool, string, error) {
+	defaultPlatform, err := normalizePlatform(o.arch)
+	if err != nil { return false, "", err }
+	_, qemuErr := exec.LookPath("qemu-x86_64")
+	qemuAvailable := qemuErr == nil
+	var reasons []string
+	for _, service := range project.Services {
+		if service.ConfigOnly { continue }
+		platform, err := servicePlatform(service, defaultPlatform)
+		if err != nil { return false, "", fmt.Errorf("service %s: %w", service.Name, err) }
+		required, reason, err := serviceNeedsVMLab(service, platform, qemuAvailable)
+		if err != nil { return false, "", err }
+		if required { reasons = append(reasons, service.Name+": "+reason) }
+	}
+	if len(reasons) == 0 { return false, "", nil }
+	return true, strings.Join(reasons, " | "), nil
+}
+
+func guestPath(hostPath, home string) (string, error) {
+	absolute, err := filepath.Abs(hostPath)
+	if err != nil { return "", err }
+	home, err = filepath.Abs(home)
+	if err != nil { return "", err }
+	relative, err := filepath.Rel(home, absolute)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path %q is outside the shared Termux home; VM Lab cannot mount it", hostPath)
+	}
+	if relative == "." { return "/mnt/termuxhome", nil }
+	return "/mnt/termuxhome/" + filepath.ToSlash(relative), nil
+}
+
+func parseVMPort(raw string) (portForward, error) {
+	var result portForward
+	value := strings.TrimSpace(raw)
+	parts := strings.Split(value, "/")
+	if len(parts) > 2 { return result, fmt.Errorf("invalid port mapping %q", raw) }
+	result.Protocol = "tcp"
+	if len(parts) == 2 {
+		result.Protocol = strings.ToLower(parts[1])
+		if result.Protocol != "tcp" && result.Protocol != "udp" { return result, fmt.Errorf("port protocol %q is unsupported", result.Protocol) }
+	}
+	fields := strings.Split(parts[0], ":")
+	var host, guest string
+	switch len(fields) {
+	case 2:
+		host, guest = fields[0], fields[1]
+	case 3:
+		if fields[0] != "" && fields[0] != "127.0.0.1" && fields[0] != "0.0.0.0" && fields[0] != "::1" {
+			return result, fmt.Errorf("host bind address %q cannot be exposed by VM Lab; only local phone access is allowed", fields[0])
+		}
+		host, guest = fields[1], fields[2]
+	default:
+		return result, fmt.Errorf("port mapping %q must explicitly specify host:guest ports", raw)
+	}
+	if strings.Contains(host, "-") || strings.Contains(guest, "-") { return result, fmt.Errorf("port ranges are not yet supported by VM Lab: %q", raw) }
+	var err error
+	result.HostPort, err = strconv.Atoi(host)
+	if err != nil || result.HostPort < 1024 || result.HostPort > 65535 { return result, fmt.Errorf("host port in %q must be between 1024 and 65535", raw) }
+	result.GuestPort, err = strconv.Atoi(guest)
+	if err != nil || result.GuestPort < 1 || result.GuestPort > 65535 { return result, fmt.Errorf("guest port in %q must be between 1 and 65535", raw) }
+	return result, nil
+}
+
+func projectPortForwards(project *compose.Project) ([]portForward, error) {
+	byHost := map[int]portForward{}
+	for _, service := range project.Services {
+		for _, raw := range service.Ports {
+			forward, err := parseVMPort(raw)
+			if err != nil { return nil, fmt.Errorf("service %s: %w", service.Name, err) }
+			if existing, ok := byHost[forward.HostPort]; ok && (existing.GuestPort != forward.GuestPort || existing.Protocol != forward.Protocol) {
+				return nil, fmt.Errorf("host port %d is mapped to multiple guest ports", forward.HostPort)
+			}
+			byHost[forward.HostPort] = forward
+		}
+	}
+	out := make([]portForward, 0, len(byHost))
+	for _, forward := range byHost { out = append(out, forward) }
+	return out, nil
+}
+
+func ensureVMLabReady() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 22*time.Minute)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, vmLabAPI+"/vm-lab/start", nil)
+	if err != nil { return err }
+	client := &http.Client{Timeout: 22*time.Minute}
+	response, err := client.Do(request)
+	if err != nil { return fmt.Errorf("VM Lab supervisor is not reachable at 127.0.0.1:2375; start the Umbrel Termux engine first: %w", err) }
+	defer response.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(response.Body, 32<<10))
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("VM Lab did not become ready (HTTP %d): %s", response.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+func addVMLabPortForward(forward portForward) error {
+	body, _ := json.Marshal(forward)
+	request, err := http.NewRequest(http.MethodPost, vmLabAPI+"/vm-lab/forward", bytes.NewReader(body))
+	if err != nil { return err }
+	request.Header.Set("Content-Type", "application/json")
+	response, err := (&http.Client{Timeout: 8*time.Second}).Do(request)
+	if err != nil { return fmt.Errorf("register VM Lab port %d: %w", forward.HostPort, err) }
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(io.LimitReader(response.Body, 8<<10))
+		return fmt.Errorf("register VM Lab port %d failed (HTTP %d): %s", forward.HostPort, response.StatusCode, strings.TrimSpace(string(data)))
+	}
+	return nil
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+}
+
+func vmLabCompose(o opts, project *compose.Project, action string) error {
+	if err := ensureVMLabReady(); err != nil { return err }
+	home, err := os.UserHomeDir()
+	if err != nil { return err }
+	workingDirectory := o.projectDirectory
+	if workingDirectory == "" {
+		workingDirectory, err = os.Getwd()
+		if err != nil { return err }
+	}
+	guestWorkingDirectory, err := guestPath(workingDirectory, home)
+	if err != nil { return fmt.Errorf("VM Lab project directory: %w", err) }
+
+	var forwards []portForward
+	if action == "up" {
+		forwards, err = projectPortForwards(project)
+		if err != nil { return err }
+		for _, forward := range forwards {
+			if err := addVMLabPortForward(forward); err != nil { return err }
+		}
+	}
+	key := filepath.Join(vmLabEngineRoot(), "vm-lab", "ssh", "id_ed25519")
+	if _, err := os.Stat(key); err != nil { return fmt.Errorf("VM Lab SSH key is missing at %s; guest provisioning did not finish", key) }
+
+	var lines []string
+	lines = append(lines, "set -eu", "export HOME=/home/umbrel", "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "export USER=umbrel")
+	for _, entry := range os.Environ() {
+		name, value, ok := strings.Cut(entry, "=")
+		if !ok || name == "" { continue }
+		switch name {
+		case "HOME", "PATH", "PWD", "OLDPWD", "PREFIX", "TMPDIR", "TMP", "TEMP", "ANDROID_DATA", "ANDROID_ROOT", "LD_PRELOAD", "LD_LIBRARY_PATH", "SHELL", "USER", "LOGNAME":
+			continue
+		}
+		value = strings.ReplaceAll(value, home+string(os.PathSeparator), "/mnt/termuxhome/")
+		if value == home { value = "/mnt/termuxhome" }
+		lines = append(lines, "export "+name+"="+shellQuote(value))
+	}
+	lines = append(lines, "cd "+shellQuote(guestWorkingDirectory))
+	var args []string
+	args = append(args, "docker", "compose", "--project-name", o.project)
+	for _, file := range o.files {
+		hostFile := file
+		if !filepath.IsAbs(hostFile) { hostFile = filepath.Join(workingDirectory, hostFile) }
+		guestFile, err := guestPath(hostFile, home)
+		if err != nil { return fmt.Errorf("Compose file %s: %w", file, err) }
+		args = append(args, "--file", guestFile)
+	}
+	if o.envFile != "" {
+		envFile, err := guestPath(o.envFile, home)
+		if err != nil { return fmt.Errorf("Compose env file: %w", err) }
+		args = append(args, "--env-file", envFile)
+	}
+	for _, profile := range o.profiles { args = append(args, "--profile", profile) }
+	switch action {
+	case "up":
+		args = append(args, "up")
+		if o.detach { args = append(args, "--detach") }
+		if o.removeOrphans { args = append(args, "--remove-orphans") }
+	case "pull":
+		args = append(args, "pull")
+	case "down":
+		args = append(args, "down")
+	case "rm":
+		args = append(args, "rm")
+		if o.force { args = append(args, "--force") }
+		if o.stop { args = append(args, "--stop") }
+	case "ps":
+		args = append(args, "ps")
+	case "logs":
+		args = append(args, "logs", "--tail", strconv.Itoa(o.tailLines))
+	default:
+		return fmt.Errorf("unsupported VM Lab Compose action %q", action)
+	}
+	args = append(args, o.positional...)
+	quoted := make([]string, len(args))
+	for i, arg := range args { quoted[i] = shellQuote(arg) }
+	lines = append(lines, "exec "+strings.Join(quoted, " "))
+
+	sshArgs := []string{"-T", "-i", key, "-p", "2222", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "umbrel@127.0.0.1", "bash -s"}
+	command := exec.Command("ssh", sshArgs...)
+	command.Stdin = strings.NewReader(strings.Join(lines, "\n")+"\n")
+	command.Stdout, command.Stderr = os.Stdout, os.Stderr
+	if err := command.Run(); err != nil { return fmt.Errorf("VM Lab Compose %s failed: %w", action, err) }
+	return nil
+}
