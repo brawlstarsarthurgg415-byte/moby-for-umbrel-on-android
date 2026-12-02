@@ -62,7 +62,7 @@ services:
 		return []string{c, "-f", yml, "-p", "t", "--data", data}
 	}
 	out, _ := exec.Command(bin, args("check")...).CombinedOutput()
-	if !strings.Contains(string(out), "CONFIG-ONLY") || !strings.Contains(string(out), "NATIVE") {
+	if !strings.Contains(string(out), "CONFIG-ONLY") || !strings.Contains(string(out), "PROOT") {
 		t.Fatalf("check output: %s", out)
 	}
 	vmYml := filepath.Join(tmp, "vm.yml")
