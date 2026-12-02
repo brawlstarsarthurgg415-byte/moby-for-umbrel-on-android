@@ -47,7 +47,7 @@ services:
     image: test/bb:1
     restart: on-failure
     volumes: ["d:/data"]
-    command: ["/bin/busybox","sh","-c","echo $FROM_IMAGE-$MINE > /data/out; while true; do sleep 1; done"]
+    command: ["/bin/busybox","sh","-c","echo started; echo $FROM_IMAGE-$MINE > /data/out; while true; do sleep 1; done"]
     environment: {MINE: ok}
 `), 0o644)
 
@@ -74,6 +74,17 @@ services:
 	rendered, err := exec.Command(bin, "--project-name", "t", "--file", yml, "config").CombinedOutput()
 	if err != nil || !strings.Contains(string(rendered), "image: test/bb:1") {
 		t.Fatalf("config yaml: %v %s", err, rendered)
+	}
+	renderedJSON, err := exec.Command(bin, "-f", yml, "config", "--format", "json").CombinedOutput()
+	if err != nil {
+		t.Fatalf("config json: %v %s", err, renderedJSON)
+	}
+	var renderedConfig map[string]any
+	if err := json.Unmarshal(renderedJSON, &renderedConfig); err != nil {
+		t.Fatalf("config --format json returned invalid JSON: %v (%s)", err, renderedJSON)
+	}
+	if err := exec.Command(bin, args("pull")...).Run(); err != nil {
+		t.Fatalf("pull should reuse the verified local OCI image: %v", err)
 	}
 	imgs, _ := exec.Command(bin, "-f", yml, "config", "--images").CombinedOutput()
 	if !strings.Contains(string(imgs), "test/bb:1") {
@@ -103,8 +114,12 @@ services:
 	if !strings.Contains(string(ps), "app") || !strings.Contains(string(ps), "running") {
 		t.Fatalf("ps: %s", ps)
 	}
-	if out, err := exec.Command(bin, args("down")...).CombinedOutput(); err != nil {
-		t.Fatalf("down: %v %s", err, out)
+	logs, err := exec.Command(bin, args("logs")...).CombinedOutput()
+	if err != nil || !strings.Contains(string(logs), "started") {
+		t.Fatalf("logs: %v %s", err, logs)
+	}
+	if out, err := exec.Command(bin, "rm", "--force", "--stop", "-f", yml, "-p", "t", "--data", data).CombinedOutput(); err != nil {
+		t.Fatalf("rm --force --stop: %v %s", err, out)
 	}
 	_ = up.Wait()
 }
