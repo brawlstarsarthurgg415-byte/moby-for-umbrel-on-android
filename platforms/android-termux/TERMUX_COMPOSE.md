@@ -1,58 +1,102 @@
-# termux-compose — Docker Compose mínimo para Android/Termux (sem root)
+# Termux Compose — Android app execution subset
 
-Objetivo: rodar apps do Umbrel sem alterar o código do Umbrel, trocando só o
-`docker compose` por este programa. Execução por **PRoot**: troca o diretório
-raiz, mas **não isola** processos, rede nem memória.
+This is a deliberately limited Compose-compatible launcher for Umbrel on
+unrooted Android/Termux. It is **not Docker Engine**, does not provide kernel
+container isolation, and is not a drop-in implementation of every Compose
+feature. The goal is to run the subset that can be proven safe and compatible
+on the Android app sandbox, and to reject everything else clearly.
 
-## Peças
-| Pacote | Função |
-|---|---|
-| `oci` (já existia) | baixa imagens, confere hash, extrai camadas com proteção contra path traversal |
-| `compose` | lê `docker-compose.yml`, mescla vários `-f`, ordena dependências, classifica cada serviço (NATIVE / ADAPT / EMULATE), gera o YAML de `config` |
-| `runner` | camadas → rootfs; monta a linha do PRoot (volumes, env, entrypoint, fake root, qemu-user para x86); detecta flags do PRoot instalado |
-| `svc` | supervisor: inicia em ordem, para em ordem inversa, reinicia por política, logs por serviço |
-| `cmd/termux-compose` | CLI: `config`, `config --images`, `check`, `up`, `down`, `ps` (aceita flags antes do subcomando, como o `docker compose`) |
-| `scripts/docker` | `docker compose ...`, `docker pull`, `docker info` mapeados para as peças acima |
+## Execution choices
 
-## Instalar e rodar no Termux (comandos curtos)
+The planner evaluates each service independently:
+
+| Plan | What actually runs | Important boundary |
+|---|---|---|
+| Native Termux component | A manifest-declared Android/Termux executable, supervised directly by Umbrel | Only explicit `runtimeComponents` declarations use this path today |
+| Linux ARM64 userspace | OCI ARM64 rootfs launched through PRoot | Shares Android's kernel and Termux UID; no namespaces, cgroups or container isolation |
+| Linux AMD64 userspace | OCI AMD64 rootfs launched through PRoot + `qemu-x86_64` when installed | QEMU user-mode translates userspace instructions; it does not boot another kernel |
+| VM Lab required | A service needing a real guest kernel or Docker socket/device/privileged features | Classification exists; automatic VM Lab provisioning and Docker-in-guest routing are **not enabled yet** |
+
+The CLI's legacy `NATIVE` classifier label means "no extra kernel feature was
+detected". The actual Compose runner still uses PRoot for an OCI Linux rootfs.
+Do not interpret that label as an Android/Bionic native executable or as
+container isolation.
+
+## Current CLI subset
+
+The `termux-compose` executable supports:
+
+- `config` (YAML), `config --format json`, and `config --images`
+- `check` (per-service compatibility report)
+- `pull` (pull OCI manifests/blobs for the selected service platform, validate
+  and unpack the rootfs)
+- `up` (start compatible services in dependency order)
+- `ps`, `logs --tail N`, `down`, and `rm --force --stop`
+
+The Umbrel Android branch adds a scoped `docker` CLI shim that accepts
+`docker compose ...` and forwards it to this executable. Other Docker CLI
+commands are rejected. This shim does not implement the Docker Engine HTTP API
+used by arbitrary Docker clients or the full Docker SDK.
+
+## Explicitly blocked or incomplete
+
+The current unrooted runner rejects service definitions that need unsupported
+Compose or kernel behavior, including:
+
+- `privileged`, `devices`, `docker.sock` and services requiring a guest kernel
+- `ports` (host/guest remapping is not implemented)
+- non-default `network_mode`, `cap_add`, and container user switching
+- Compose keys that the parser has not implemented
+- Compose `build:` (publish an OCI image before installing)
+- AMD64 userspace if `qemu-x86_64` is not installed
+
+PRoot shares the host network and does not create per-app network namespaces,
+bridge networking, cgroups or a security boundary. A bind volume is writable
+according to the Termux app's permissions; read-only enforcement is not yet
+complete on every Android PRoot version. Do not expose a Docker-shaped API on
+the LAN.
+
+## App compatibility rules
+
+1. Explicit `runtimeComponents` may run as native Termux, PRoot Linux
+   userspace, or a configured QEMU VM component. Each component is checked
+   separately; a running process is reported from observed process state.
+2. Compose apps are enabled only when the signed Termux Compose binary and the
+   local CLI shim are installed. The Umbrel manager uses the Compose adapter
+   instead of Dockerode image pulls in this mode.
+3. An unsupported service blocks the app start rather than being silently
+   skipped or reported as running.
+4. A service marked VM-LAB-required is **not yet started in a VM**. The shared
+   VM Lab, Docker-in-guest endpoint, guest networking, volume sharing and
+   automatic fallback are separate work and must pass device tests before
+   those services are enabled.
+
+## Build and test
+
+From the repository root:
+
+```sh
+cd platforms/android-termux
+GOWORK=off go vet ./...
+GOWORK=off go test -race -count=1 ./...
 ```
-sh platforms/android-termux/scripts/install.sh
-sh platforms/android-termux/scripts/demo.sh
-```
-Parar: `termux-compose down -p NOME`. Estado em `~/.termux-engine`.
 
-## Como cada serviço é tratado
-- **NATIVE**: roda por PRoot como está.
-- **ADAPT**: roda com ajustes e avisos (`cap_add` ignorado, `network_mode: host` = rede do celular, porta < 1024 avisada, chaves de compose não implementadas listadas).
-- **EMULATE**: precisa de kernel real (`privileged`, `devices`, `docker.sock`) ou de x86. x86 roda por `qemu-user` se existir `qemu-x86_64`. O resto é **recusado com mensagem** (`SKIP ... NOT SUPPORTED YET`); a camada de VM (QEMU + Docker real) **ainda não existe**.
+The CI workflow also builds Android ARM64 and Linux ARM64 tools. A green Linux
+CI run proves the Linux test environment only; it does not prove that the
+S23+ kernel, Android background execution, PRoot, QEMU performance or actual
+Umbrel app catalog works on-device.
 
-## Relatório de compatibilidade
+## Next implementation gates
 
-### PASSOU (Linux x86_64, `go test -race`; NÃO é teste no Android)
-- compose: interpolação `${V:-x}`, ordem por dependência, ciclo e dependência inexistente dão erro, mesclagem de arquivos, `app_proxy` só-configuração, YAML de `config`, classificação em camadas, 8 composes reais de teste do Umbrel.
-- svc: iniciar/parar, logs, reinício `on-failure`, sem reinício com `no`, SIGKILL em processo teimoso, parada em ordem inversa, comando inválido.
-- runner: volumes (nomeados e absolutos), entrypoint/cmd, env, linha do PRoot, **ponta a ponta com PRoot real** (camada → rootfs → PRoot → supervisor → volume persistido + env + log).
-- termux-compose: `check`, `config` e `config --images` com flags estilo docker, `up` com serviço real, `ps`, `down`, serviço `privileged` recusado.
-- oci, engine, compat (já existiam): testes unitários passam.
-- Compilação `android/arm64` e `linux/arm64` dos 4 binários.
-
-### FALHOU durante o desenvolvimento (e foi corrigido)
-- PRoot 5.1.0 não conhece `--kill-on-exit`/`--link2symlink` → agora detectado em tempo de execução.
-- `engine.Get` devolvia ponteiro interno (race de dados) → agora devolve cópia.
-- `down` esperava processo zumbi → agora zumbi conta como parado.
-
-### NÃO SUPORTADO PELO ANDROID (sem root)
-- Isolamento real (namespaces, cgroups), limites de CPU/memória, rede isolada entre apps.
-- Mapear porta do host diferente da do app (PRoot compartilha a rede): `8080:80` não vira nada; o app escuta onde estiver configurado. Portas < 1024 não abrem.
-- Volume somente-leitura (`:ro`) **não é imposto** (o PRoot não tem bind ro).
-
-### NÃO TESTADO NO DISPOSITIVO REAL (S23+)
-- Tudo acima rodando no Termux. Riscos conhecidos: resolução de DNS de binário Go no Android; versão do PRoot do Termux; encerramento de processos em segundo plano pelo Android; pull real do Docker Hub (sem acesso de registry no ambiente de desenvolvimento — só testado contra registry falso).
-- Rodar o `umbreld` (Node) e instalar apps da loja do Umbrel.
-
-### AINDA NÃO IMPLEMENTADO (ordem sugerida)
-1. **Socket compatível com a API do Docker** (o umbreld usa dockerode: `listContainers`, `getContainer`, `getImage`, `listImages`, `pull`). O `engine` tem parte da API mas não está ligado ao `termux-compose`.
-2. Camada de VM (QEMU + Alpine + Docker real) para os serviços EMULATE.
-3. Espera por `depends_on: condition` e `healthcheck` (hoje só ordem de início).
-4. Encaminhador TCP em espaço de usuário para remapear portas.
-5. Testes de memória e de bateria no aparelho.
+1. Get the Compose subset's unit, PRoot E2E, and Android ARM64 cross-build
+   workflow green.
+2. Complete a real Termux test for app install, pull, start, logs, restart,
+   stop, uninstall, volumes and reachable app ports.
+3. Add a loopback-only Docker API adapter only if Umbrel's remaining
+   Dockerode call sites require it; do not point Dockerode at a partial shim.
+4. Build the shared ARM64 VM Lab with a pinned guest image, Docker Engine inside
+   the guest, safe disk lifecycle, QMP recovery, console access, resource
+   budgets and explicit port/volume forwarding.
+5. Route only kernel-dependent services to that VM after guest boot and app
+   integration tests pass. ARM64 should be the default to avoid unnecessary
+   instruction translation on this device.
