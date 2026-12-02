@@ -126,3 +126,38 @@ func TestRenderMerge(t *testing.T) {
 		t.Errorf("version must be dropped and command replaced:\n%s", s)
 	}
 }
+
+func TestParseLongFormPortsVolumesAndDevicesForVMRouting(t *testing.T) {
+	input := `services:
+  app:
+    image: example/app:latest
+    ports:
+      - target: 80
+        published: "8080"
+        host_ip: 127.0.0.1
+        protocol: tcp
+    volumes:
+      - type: bind
+        source: ./data
+        target: /data
+        read_only: true
+    devices:
+      - path_on_host: /dev/example
+        path_in_container: /dev/example
+`
+	project, err := Parse([]byte(input), nil)
+	if err != nil { t.Fatal(err) }
+	service := project.Services["app"]
+	if len(service.Ports) != 1 || service.Ports[0] != "127.0.0.1:8080:80/tcp" {
+		t.Fatalf("long-form ports not normalized: %#v", service.Ports)
+	}
+	if len(service.Volumes) != 1 || service.Volumes[0] != "./data:/data:ro" {
+		t.Fatalf("long-form volume not normalized: %#v", service.Volumes)
+	}
+	if !strings.Contains(strings.Join(service.Unsupported, ","), "long-form volumes") {
+		t.Fatalf("long-form volume must force the Docker Compose VM backend: %#v", service.Unsupported)
+	}
+	if len(service.Devices) != 1 || service.Devices[0] != "/dev/example" {
+		t.Fatalf("long-form device was not detected: %#v", service.Devices)
+	}
+}
