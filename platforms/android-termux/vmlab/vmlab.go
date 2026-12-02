@@ -265,6 +265,7 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"      termuxhome /mnt/termuxhome 9p trans=virtio,version=9p2000.L,cache=loose,nofail,_netdev 0 0",
 		"runcmd:",
 		"  - [mkdir, -p, /mnt/termuxhome]",
+		"  - [mount, -a]",
 		"  - [mkdir, -p, /usr/libexec/docker/cli-plugins]",
 		"  - [ln, -sf, /usr/bin/docker-compose, /usr/libexec/docker/cli-plugins/docker-compose]",
 		"  - [systemctl, daemon-reload]",
