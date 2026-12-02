@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"strings"
 )
 
 const sample = `
@@ -159,5 +160,28 @@ func TestParseLongFormPortsVolumesAndDevicesForVMRouting(t *testing.T) {
 	}
 	if len(service.Devices) != 1 || service.Devices[0] != "/dev/example" {
 		t.Fatalf("long-form device was not detected: %#v", service.Devices)
+	}
+}
+
+func TestParseMarksDockerEngineProjectFeaturesForVMFallback(t *testing.T) {
+	input := `services:
+  app:
+    image: example/app:latest
+    depends_on:
+      database:
+        condition: service_healthy
+  database:
+    image: postgres:16
+networks:
+  private:
+    driver: bridge
+volumes:
+  database-data:
+`
+	project, err := Parse([]byte(input), nil)
+	if err != nil { t.Fatal(err) }
+	if len(project.Unsupported) == 0 { t.Fatal("top-level network/volume resources must trigger the Docker guest backend") }
+	if !strings.Contains(strings.Join(project.Services["app"].Unsupported, ","), "long-form depends_on") {
+		t.Fatalf("long-form depends_on was silently treated as native: %#v", project.Services["app"].Unsupported)
 	}
 }
