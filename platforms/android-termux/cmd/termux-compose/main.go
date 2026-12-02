@@ -491,7 +491,7 @@ func cmdUp(o opts) error {
 			blocked = append(blocked, name+": "+err.Error())
 			continue
 		}
-		fmt.Printf("START %-18s %s [%s]\n", name, s.Image, v.Tier)
+		fmt.Printf("START %-18s %s [%s]\n", name, s.Image, executionTier(s, platform))
 		for _, r := range v.Reasons {
 			fmt.Printf("      note: %s\n", r)
 		}
@@ -556,6 +556,16 @@ func servicePlatform(s *compose.Service, fallback string) (string, error) {
 		requested = fallback
 	}
 	return normalizePlatform(requested)
+}
+
+func executionTier(s *compose.Service, platform string) string {
+	if kernelRequirement(s) != "" {
+		return "VM-LAB"
+	}
+	if platform == "linux/amd64" {
+		return "QEMU-USER"
+	}
+	return "PROOT"
 }
 
 func kernelRequirement(s *compose.Service) string {
