@@ -198,8 +198,30 @@ func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
+func validateVMLabVolumes(project *compose.Project, workingDirectory, home string) error {
+	for _, service := range project.Services {
+		for _, volume := range service.Volumes {
+			source, _, _ := strings.Cut(volume, ":")
+			if source == "" || source == "/var/run/docker.sock" { continue }
+			if filepath.IsAbs(source) {
+				if _, err := guestPath(source, home); err != nil {
+					return fmt.Errorf("service %s volume %q: %w", service.Name, volume, err)
+				}
+				continue
+			}
+			// Simple names are Docker-managed named volumes. Relative paths are
+			// host bind mounts and must resolve under the shared Termux home.
+			if source == "." || strings.HasPrefix(source, "./") || strings.HasPrefix(source, "../") || strings.Contains(source, string(os.PathSeparator)) {
+				if _, err := guestPath(filepath.Join(workingDirectory, source), home); err != nil {
+					return fmt.Errorf("service %s volume %q: %w", service.Name, volume, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func vmLabCompose(o opts, project *compose.Project, action string) error {
-	if err := ensureVMLabReady(); err != nil { return err }
 	home, err := os.UserHomeDir()
 	if err != nil { return err }
 	workingDirectory := o.projectDirectory
@@ -209,11 +231,17 @@ func vmLabCompose(o opts, project *compose.Project, action string) error {
 	}
 	guestWorkingDirectory, err := guestPath(workingDirectory, home)
 	if err != nil { return fmt.Errorf("VM Lab project directory: %w", err) }
+	if project != nil {
+		if err := validateVMLabVolumes(project, workingDirectory, home); err != nil { return err }
+	}
 
 	var forwards []portForward
 	if action == "up" {
 		forwards, err = projectPortForwards(project)
 		if err != nil { return err }
+	}
+	if err := ensureVMLabReady(); err != nil { return err }
+	if action == "up" {
 		for _, forward := range forwards {
 			if err := addVMLabPortForward(forward); err != nil { return err }
 		}
