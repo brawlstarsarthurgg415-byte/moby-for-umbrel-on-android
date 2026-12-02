@@ -102,3 +102,14 @@ Umbrel app catalog works on-device.
    port forwarding, shared bind mounts, and recovery on the S23+.
 5. Measure QEMU TCG performance, Android process lifetime, RAM, heat and battery;
    keep VM resources capped and ARM64 as the default.
+
+
+## Umbrel app gateway integration
+
+When a Compose project includes the config-only `app_proxy` service with
+`APP_HOST` and `APP_PORT`, the VM Lab renderer removes that marker service,
+adds a guest-side `APP_PORT:APP_PORT` publication to the service named by
+`APP_HOST`, and registers the matching QEMU loopback forward. Umbrel's host
+app gateway then targets `127.0.0.1:APP_PORT`. Pure PRoot projects persist
+their backend choice too, so the same gateway targets phone loopback instead
+of trying to resolve a non-existent Docker container IP.
