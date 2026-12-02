@@ -108,6 +108,19 @@ func TestControlHealthDoesNotClaimGuestIsReady(t *testing.T) {
 	}
 }
 
+
+func TestVMStartControlRequiresPOST(t *testing.T) {
+	lab := testLab(t)
+	server := httptest.NewServer(lab.Handler())
+	defer server.Close()
+	response, err := http.Get(server.URL + "/vm-lab/start")
+	if err != nil { t.Fatal(err) }
+	response.Body.Close()
+	if response.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /vm-lab/start must not trigger VM boot; got HTTP %d", response.StatusCode)
+	}
+}
+
 func TestPortForwardValidationFailsClosed(t *testing.T) {
 	lab := testLab(t)
 	if err := lab.AddForward(80, 80, "tcp"); err == nil {
