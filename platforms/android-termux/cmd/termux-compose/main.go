@@ -231,18 +231,24 @@ func cmdCheck(o opts) error {
 			qemuReady = qemuErr == nil
 		}
 		reason := strings.Join(v.Reasons, "; ")
+		tier := "PROOT"
 		if platform == "linux/amd64" {
 			if qemuReady {
-				reason = strings.TrimSpace(reason + "; QEMU user-mode available (userspace emulation only)")
+				tier = "QEMU-USER"
+				reason = strings.TrimSpace(reason + "; QEMU user-mode translates userspace only; the Android kernel is still shared")
 			} else {
+				tier = "BLOCKED"
 				reason = strings.TrimSpace(reason + "; install qemu-user-x86-64 for this userspace architecture")
 			}
 		}
 		if required := kernelRequirement(s); required != "" {
-			fmt.Printf("%-20s VM-LAB  %s\n", n, required)
-		} else {
-			fmt.Printf("%-20s %-8s %s\n", n, v.Tier, reason)
+			tier = "VM-LAB"
+			reason = required
+		} else if blocked := unsupportedForPlatform(s, v, platform, qemuReady); blocked != "" {
+			tier = "BLOCKED"
+			reason = blocked
 		}
+		fmt.Printf("%-20s %-10s %s\n", n, tier, reason)
 		fmt.Printf("%-20s image=%s platform=%s\n", "", s.Image, platform)
 	}
 	return nil
