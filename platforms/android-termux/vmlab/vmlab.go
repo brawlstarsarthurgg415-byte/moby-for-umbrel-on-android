@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	defaultImageURL = "https://cloudfront.debian.net/cdimage/cloud/trixie/daily/latest/debian-13-generic-arm64-daily.qcow2"
+	defaultImageURL = "https://cloudfront.debian.net/cdimage/cloud/trixie/daily/latest/debian-13-genericcloud-arm64-daily.qcow2"
 	defaultImageManifestURL = "https://cloudfront.debian.net/cdimage/cloud/trixie/daily/latest/SHA512SUMS"
 	dockerGuestAddr = "127.0.0.1:2376"
 	defaultRAMMiB = 1024
@@ -223,8 +223,11 @@ func (l *Lab) dockerAPIReady() bool {
 }
 
 func (l *Lab) imagePaths() (string, string) {
-	return filepath.Join(l.cfg.Root, "images", "debian-13-arm64-base.qcow2"),
-		filepath.Join(l.cfg.Root, "images", "vm-lab.qcow2")
+	// Keep the previous generic image and overlay untouched as a recovery
+	// backup. The smaller genericcloud image gets its own backing file and
+	// overlay so qcow2 never points at a replaced backing image.
+	return filepath.Join(l.cfg.Root, "images", "debian-13-genericcloud-arm64-base.qcow2"),
+		filepath.Join(l.cfg.Root, "images", "vm-lab-genericcloud.qcow2")
 }
 
 func firstFile(candidates []string) (string, error) {
@@ -476,7 +479,7 @@ func (l *Lab) startSeedServer(publicKey string) (string, error) {
 	}
 	// Bump the NoCloud instance ID when provisioning changes so cloud-init
 	// does not reuse a cached, previously invalid user-data document.
-	metaData := "instance-id: umbrel-vm-lab-04\nlocal-hostname: umbrel-vm-lab\n"
+	metaData := "instance-id: umbrel-vm-lab-05\nlocal-hostname: umbrel-vm-lab\n"
 	prefix := "/" + token + "/"
 	mux.HandleFunc(prefix+"user-data", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/cloud-config")
