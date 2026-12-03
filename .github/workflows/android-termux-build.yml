@@ -79,6 +79,31 @@ jobs:
           file dist/termux-engine-android-arm64 dist/termux-compose-android-arm64
           ls -lh dist/termux-engine-android-arm64 dist/termux-compose-android-arm64
 
+      - name: Install QEMU ARM64 and UEFI smoke-test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm qemu-utils qemu-efi-aarch64 openssh-client curl
+          command -v qemu-system-aarch64
+          test -s /usr/share/AAVMF/AAVMF_CODE.fd
+          test -s /usr/share/AAVMF/AAVMF_VARS.fd
+
+      - name: Build Linux host supervisor for end-to-end guest test
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          (
+            cd platforms/android-termux
+            go build -v -trimpath -o ../../dist/termux-engine-linux-amd64 ./cmd/termux-engine
+          )
+
+      - name: Boot Debian ARM64 and test Docker API plus Compose in guest
+        timeout-minutes: 35
+        run: |
+          bash -n platforms/android-termux/tests/vm-lab-docker-smoke.sh
+          bash platforms/android-termux/tests/vm-lab-docker-smoke.sh dist/termux-engine-linux-amd64
+
       - name: Upload Android ARM64 candidates
         uses: actions/upload-artifact@v4
         with:
