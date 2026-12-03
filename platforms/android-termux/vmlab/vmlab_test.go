@@ -1,7 +1,8 @@
 package vmlab
 
 import (
-	"io"
+	"encoding/binary"
+"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -47,12 +48,69 @@ func TestImagePathsUseDedicatedGenericCloudDiskAndPreserveLegacyDisk(t *testing.
 	if filepath.Base(base) != "debian-13-genericcloud-arm64-base.qcow2" {
 		t.Fatalf("unexpected Debian base image path: %s", base)
 	}
-	if filepath.Base(overlay) != "vm-lab-genericcloud.qcow2" {
+	if filepath.Base(overlay) != "vm-lab-genericcloud-termux.qcow2" {
 		t.Fatalf("unexpected VM overlay path: %s", overlay)
 	}
 	legacy := filepath.Join(lab.cfg.Root, "images", "vm-lab.qcow2")
 	if overlay == legacy {
 		t.Fatal("genericcloud migration must not overwrite the previous VM disk")
+	}
+}
+
+func TestPatchTermuxFstabUsesStableDeviceAndNonBlockingMount(t *testing.T) {
+	input := "PARTUUID=7e4300ff-2c38-4dc0-a539-97848c657495 / ext4 rw,discard 0 1\n" +
+		"PARTUUID=0a53e42e-39a1-455c-a935-30b69549585c /boot/efi vfat defaults,umask=077 0 2\n"
+	got, changed := patchTermuxFstab(input)
+	if !changed {
+		t.Fatal("expected EFI fstab entry to be patched")
+	}
+	if !strings.Contains(got, "/dev/vda15 /boot/efi vfat defaults,umask=077,nofail,x-systemd.device-timeout=5s 0 2") {
+		t.Fatalf("EFI fstab entry was not made safe for Termux: %q", got)
+	}
+	again, changed := patchTermuxFstab(got)
+	if changed || again != got {
+		t.Fatal("EFI fstab patch must be idempotent")
+	}
+}
+
+func TestLargestGPTPartition(t *testing.T) {
+	image := filepath.Join(t.TempDir(), "disk.raw")
+	file, err := os.Create(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Truncate(512 * 8192); err != nil {
+		t.Fatal(err)
+	}
+	header := make([]byte, 512)
+	copy(header[:8], "EFI PART")
+	binary.LittleEndian.PutUint64(header[72:80], 2)
+	binary.LittleEndian.PutUint32(header[80:84], 4)
+	binary.LittleEndian.PutUint32(header[84:88], 128)
+	if _, err := file.WriteAt(header, 512); err != nil {
+		t.Fatal(err)
+	}
+	entries := make([]byte, 4*128)
+	copy(entries[:16], []byte("linux-root-type!"))
+	copy(entries[16:32], []byte("linux-root-uuid!"))
+	binary.LittleEndian.PutUint64(entries[32:40], 2048)
+	binary.LittleEndian.PutUint64(entries[40:48], 6143)
+	copy(entries[128:144], []byte("efi-partition!!"))
+	copy(entries[144:160], []byte("efi-partition-id"))
+	binary.LittleEndian.PutUint64(entries[160:168], 1024)
+	binary.LittleEndian.PutUint64(entries[168:176], 2047)
+	if _, err := file.WriteAt(entries, 1024); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	start, count, err := largestGPTPartition(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if start != 2048 || count != 4096 {
+		t.Fatalf("unexpected root partition: start=%d count=%d", start, count)
 	}
 }
 
@@ -119,7 +177,7 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 		"docker.io",
 		"docker-compose",
 		"bootcmd:",
-		"sed -i '\\|[[:space:]]/boot/efi[[:space:]]|d' /etc/fstab",
+		"sed -i '\\|[[:space:]]/boot/efi[[:space:]]|{s|^[^[:space:]]*|/dev/vda15|;s|defaults,umask=077|defaults,umask=077,nofail,x-systemd.device-timeout=5s|;}' /etc/fstab",
 		"systemctl daemon-reload",
 		"systemctl reset-failed boot-efi.mount local-fs.target",
 		"systemctl start local-fs.target",
@@ -155,7 +213,7 @@ func TestSeedMetadataHasInstanceID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "instance-id: umbrel-vm-lab-05") {
+	if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "instance-id: umbrel-vm-lab-06") {
 		t.Fatalf("invalid NoCloud metadata: status=%d body=%q", response.StatusCode, body)
 	}
 }
