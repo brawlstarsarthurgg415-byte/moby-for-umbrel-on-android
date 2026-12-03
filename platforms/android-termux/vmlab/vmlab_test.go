@@ -99,6 +99,7 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 	}
 	for _, expected := range []string{
 		"#cloud-config",
+		"instance-id: umbrel-vm-lab-02",
 		"ssh_authorized_keys:",
 		"ssh-ed25519 AAAATEST vm-lab-test",
 		"docker.io",
