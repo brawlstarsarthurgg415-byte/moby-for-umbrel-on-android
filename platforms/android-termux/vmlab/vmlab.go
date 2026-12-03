@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -26,8 +27,8 @@ import (
 )
 
 const (
-	defaultImageURL = "https://cloud.debian.org/images/cloud/trixie/20260706-2531/debian-13-generic-arm64.qcow2"
-	defaultImageSHA = "b8a05fc7c18deff0aa213ddbdc883ccfaeeee1478f12d608e9da97a7aaaac5f9"
+	defaultImageURL = "https://cloudfront.debian.net/cdimage/cloud/trixie/daily/latest/debian-13-generic-arm64-daily.qcow2"
+	defaultImageManifestURL = "https://cloudfront.debian.net/cdimage/cloud/trixie/daily/latest/SHA512SUMS"
 	dockerGuestAddr = "127.0.0.1:2376"
 	defaultRAMMiB = 1024
 	defaultCPUs = 2
@@ -120,7 +121,8 @@ func New(cfg Config) (*Lab, error) {
 	if cfg.QEMUImg == "" { cfg.QEMUImg = os.Getenv("UMBREL_QEMU_IMG") }
 	if cfg.QEMUImg == "" { cfg.QEMUImg = "qemu-img" }
 	if cfg.ImageURL == "" { cfg.ImageURL = defaultImageURL }
-	if cfg.ImageSHA256 == "" { cfg.ImageSHA256 = defaultImageSHA }
+	// The official Debian daily image is verified against its adjacent SHA512SUMS manifest.
+	// ImageSHA256 remains an optional override for explicitly pinned custom images.
 	if cfg.RAMMiB == 0 { cfg.RAMMiB = defaultRAMMiB }
 	if cfg.CPUs == 0 { cfg.CPUs = defaultCPUs }
 	if cfg.DiskGiB == 0 { cfg.DiskGiB = defaultDiskGiB }
@@ -128,8 +130,10 @@ func New(cfg Config) (*Lab, error) {
 	if cfg.RAMMiB < 768 || cfg.RAMMiB > 2048 { return nil, errors.New("VM Lab RAM must be between 768 and 2048 MiB") }
 	if cfg.CPUs < 1 || cfg.CPUs > 4 { return nil, errors.New("VM Lab vCPU count must be between 1 and 4") }
 	if cfg.DiskGiB < 8 || cfg.DiskGiB > 64 { return nil, errors.New("VM Lab disk must be between 8 and 64 GiB") }
-	if len(cfg.ImageSHA256) != 64 { return nil, errors.New("VM Lab image SHA-256 must contain 64 hexadecimal characters") }
-	if _, err := hex.DecodeString(cfg.ImageSHA256); err != nil { return nil, errors.New("VM Lab image SHA-256 is not hexadecimal") }
+	if cfg.ImageSHA256 != "" {
+		if len(cfg.ImageSHA256) != 64 { return nil, errors.New("VM Lab image SHA-256 must contain 64 hexadecimal characters") }
+		if _, err := hex.DecodeString(cfg.ImageSHA256); err != nil { return nil, errors.New("VM Lab image SHA-256 is not hexadecimal") }
+	}
 	parsed, err := url.Parse(cfg.ImageURL)
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" { return nil, errors.New("VM Lab base image must use an HTTPS URL") }
 	if cfg.Logger == nil { cfg.Logger = log.New(os.Stderr, "[vm-lab] ", log.LstdFlags) }
@@ -260,35 +264,75 @@ func verifySHA256(path, expected string) error {
 	return nil
 }
 
+func fetchHTTPS(ctx context.Context, source string, limit int64) ([]byte, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+	if err != nil { return nil, err }
+	client := &http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" { return errors.New("VM Lab download redirected away from HTTPS") }
+		if len(via) >= 5 { return errors.New("too many VM Lab download redirects") }
+		return nil
+	}}
+	response, err := client.Do(request)
+	if err != nil { return nil, err }
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK { return nil, fmt.Errorf("HTTP %s", response.Status) }
+	if response.ContentLength > limit { return nil, errors.New("VM Lab download exceeds size limit") }
+	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil { return nil, err }
+	if int64(len(data)) > limit { return nil, errors.New("VM Lab download exceeds size limit") }
+	return data, nil
+}
+
+func (l *Lab) expectedImageSHA512(ctx context.Context) (string, error) {
+	manifestURL := defaultImageManifestURL
+	if parsed, err := url.Parse(l.cfg.ImageURL); err == nil {
+		parsed.Path = filepath.ToSlash(filepath.Join(filepath.Dir(parsed.Path), "SHA512SUMS"))
+		parsed.RawQuery, parsed.Fragment = "", ""
+		manifestURL = parsed.String()
+	}
+	data, err := fetchHTTPS(ctx, manifestURL, 2<<20)
+	if err != nil { return "", fmt.Errorf("download Debian SHA512SUMS manifest: %w", err) }
+	imageName := filepath.Base(l.cfg.ImageURL)
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && strings.TrimPrefix(fields[1], "*") == imageName {
+			if len(fields[0]) != 128 { return "", errors.New("Debian SHA512SUMS contains an invalid digest") }
+			if _, err := hex.DecodeString(fields[0]); err != nil { return "", errors.New("Debian SHA512SUMS contains a non-hexadecimal digest") }
+			return strings.ToLower(fields[0]), nil
+		}
+	}
+	return "", fmt.Errorf("Debian SHA512SUMS does not contain %s", imageName)
+}
+
+func verifySHA512(path, expected string) error {
+	file, err := os.Open(path)
+	if err != nil { return err }
+	defer file.Close()
+	hash := sha512.New()
+	if _, err := io.Copy(hash, file); err != nil { return err }
+	if fmt.Sprintf("%x", hash.Sum(nil)) != strings.ToLower(expected) { return errors.New("SHA-512 mismatch") }
+	return nil
+}
+
 func (l *Lab) downloadBase(ctx context.Context, destination string) error {
-	if err := verifySHA256(destination, l.cfg.ImageSHA256); err == nil { return nil }
+	if l.cfg.ImageSHA256 != "" {
+		if err := verifySHA256(destination, l.cfg.ImageSHA256); err == nil { return nil }
+	} else if expected, err := l.expectedImageSHA512(ctx); err == nil {
+		if err := verifySHA512(destination, expected); err == nil { return nil }
+	}
 	tmp := destination + ".download"
 	_ = os.Remove(tmp)
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, l.cfg.ImageURL, nil)
-	if err != nil { return err }
-	client := &http.Client{
-		Timeout: 20 * time.Minute,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if req.URL.Scheme != "https" { return errors.New("VM Lab image download redirected away from HTTPS") }
-			if len(via) >= 5 { return errors.New("too many VM Lab image redirects") }
-			return nil
-		},
-	}
-	response, err := client.Do(request)
+	data, err := fetchHTTPS(ctx, l.cfg.ImageURL, 2<<30)
 	if err != nil { return fmt.Errorf("download Debian ARM64 cloud image: %w", err) }
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK { return fmt.Errorf("download Debian ARM64 cloud image: HTTP %s", response.Status) }
-	if response.ContentLength > 2<<30 { return errors.New("VM Lab base image exceeds the 2 GiB safety limit") }
-	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil { return err }
-	written, copyErr := io.Copy(file, io.LimitReader(response.Body, (2<<30)+1))
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if copyErr != nil { _ = os.Remove(tmp); return copyErr }
-	if syncErr != nil { _ = os.Remove(tmp); return syncErr }
-	if closeErr != nil { _ = os.Remove(tmp); return closeErr }
-	if written > 2<<30 { _ = os.Remove(tmp); return errors.New("VM Lab base image exceeds the 2 GiB safety limit") }
-	if err := verifySHA256(tmp, l.cfg.ImageSHA256); err != nil {
+	if err := os.WriteFile(tmp, data, 0600); err != nil { _ = os.Remove(tmp); return err }
+	if l.cfg.ImageSHA256 != "" {
+		err = verifySHA256(tmp, l.cfg.ImageSHA256)
+	} else {
+		var expected string
+		expected, err = l.expectedImageSHA512(ctx)
+		if err == nil { err = verifySHA512(tmp, expected) }
+	}
+	if err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("Debian ARM64 image checksum verification failed: %w", err)
 	}
