@@ -792,14 +792,8 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"      - " + publicKey,
 		"ssh_pwauth: false",
 		"disable_root: true",
-		"package_update: true",
+		"package_update: false",
 		"package_upgrade: false",
-		"packages:",
-		"  - docker.io",
-		"  - docker-compose",
-		"  - socat",
-		"  - openssh-server",
-		"  - rsync",
 		"write_files:",
 		"  - path: /etc/systemd/system/docker.service.d/10-vm-lab.conf",
 		"    permissions: \"0644\"",
@@ -817,6 +811,9 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		// first-boot commands limited to share setup and service provisioning.
 		// Use plain shell-command scalars instead of YAML flow sequences. This
 		// avoids cloud-init parsing failures on the Debian ARM64 guest.
+		"  - apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update",
+		"  - DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose socat openssh-server rsync",
+		"  - usermod -aG docker umbrel",
 		"  - mkdir -p " + l.cfg.Home,
 		"  - mount -a || true",
 		"  - mkdir -p /usr/libexec/docker/cli-plugins",
@@ -855,7 +852,7 @@ func (l *Lab) createSeedISO(publicKey string) (string, error) {
 	}
 	files := map[string]string{
 		"user-data":      userData,
-		"meta-data":      "instance-id: umbrel-vm-lab-11\nlocal-hostname: umbrel-vm-lab\n",
+		"meta-data":      "instance-id: umbrel-vm-lab-12\nlocal-hostname: umbrel-vm-lab\n",
 		"network-config": networkConfig,
 	}
 	for name, contents := range files {

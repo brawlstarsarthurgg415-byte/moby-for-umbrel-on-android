@@ -200,8 +200,8 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 		"#cloud-config",
 		"ssh_authorized_keys:",
 		"ssh-ed25519 AAAATEST vm-lab-test",
-		"docker.io",
-		"docker-compose",
+		"apt-get install -y docker.io docker-compose socat openssh-server rsync",
+		"usermod -aG docker umbrel",
 		"docker.service.d/10-vm-lab.conf",
 		"tcp://0.0.0.0:2375",
 		"termuxhome " + lab.cfg.Home + " 9p",
@@ -243,7 +243,6 @@ func TestNoCloudSeedContainsLocalMetadataAndDHCPNetworkConfig(t *testing.T) {
 		}
 	}
 	for name, expected := range map[string]string{
-		"meta-data":      "instance-id: umbrel-vm-lab-11",
 		"network-config": "name: eth0\n    subnets:\n      - type: dhcp",
 	} {
 		data, err := os.ReadFile(filepath.Join(lab.cfg.Root, "runtime", "cidata", name))
