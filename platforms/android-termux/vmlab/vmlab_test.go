@@ -263,6 +263,7 @@ func TestQemuArgumentsUseOnePersistentGuestAndLoopbackControlPorts(t *testing.T)
 		"virt,accel=tcg",
 		"-smp 2",
 		"-m 1024",
+		"-boot order=c,menu=off",
 		"hostfwd=tcp:127.0.0.1:2222-:22",
 		"hostfwd=tcp:127.0.0.1:2376-:2375",
 		"mount_tag=termuxhome",

@@ -914,6 +914,9 @@ func (l *Lab) qemuArguments(code, vars, overlay, seedISO string) []string {
 		"-display", "none",
 		"-monitor", "none",
 		"-no-reboot",
+		// The local CIDATA disk changes the UEFI device map. Explicitly keep the
+		// Debian system disk first instead of falling back to the UEFI shell.
+		"-boot", "order=c,menu=off",
 		"-rtc", "base=utc",
 		"-serial", "file:" + l.serialPath,
 		"-qmp", "unix:" + l.qmpPath + ",server=on,wait=off",
