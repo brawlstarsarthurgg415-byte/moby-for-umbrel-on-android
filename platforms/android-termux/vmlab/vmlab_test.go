@@ -21,7 +21,7 @@ func testLab(t *testing.T) *Lab {
 		Root: filepath.Join(t.TempDir(), "lab"),
 		Home: sharedData,
 		ImageURL: defaultImageURL,
-		ImageSHA256: defaultImageSHA,
+		ImageSHA256: "",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +36,7 @@ func TestNewRefusesToShareEntireTermuxHome(t *testing.T) {
 		Root: filepath.Join(t.TempDir(), "lab"),
 		Home: home,
 		ImageURL: defaultImageURL,
-		ImageSHA256: defaultImageSHA,
+		ImageSHA256: "",
 	})
 	if err == nil { t.Fatal("expected the entire Termux home to be rejected as a VM share") }
 }
@@ -61,7 +61,7 @@ func TestNewRejectsSymlinkEscapingTermuxHome(t *testing.T) {
 		Root: filepath.Join(t.TempDir(), "lab"),
 		Home: link,
 		ImageURL: defaultImageURL,
-		ImageSHA256: defaultImageSHA,
+		ImageSHA256: "",
 	})
 	if err == nil { t.Fatal("expected a symlink escaping Termux HOME to be rejected") }
 }
@@ -71,13 +71,13 @@ func TestNewRejectsShareOutsideTermuxHome(t *testing.T) {
 		Root: filepath.Join(t.TempDir(), "lab"),
 		Home: filepath.Join(t.TempDir(), "private-share"),
 		ImageURL: defaultImageURL,
-		ImageSHA256: defaultImageSHA,
+		ImageSHA256: "",
 	})
 	if err == nil { t.Fatal("expected an external host directory to be rejected as the VM share") }
 }
 
 func TestNewRejectsUnsafeImageSourceAndDigest(t *testing.T) {
-	base := Config{Root: t.TempDir(), ImageURL: "http://example.invalid/image.qcow2", ImageSHA256: defaultImageSHA}
+	base := Config{Root: t.TempDir(), ImageURL: "http://example.invalid/image.qcow2", ImageSHA256: ""}
 	if _, err := New(base); err == nil {
 		t.Fatal("expected non-HTTPS image source to be rejected")
 	}
