@@ -458,7 +458,9 @@ func (l *Lab) startSeedServer(publicKey string) (string, error) {
 	if _, ok := parsedUserData["runcmd"].([]any); !ok {
 		return "", errors.New("validate VM Lab cloud-init user-data: runcmd must be a YAML sequence")
 	}
-	// Bump the NoCloud instance ID when provisioning changes so cloud-init\n\t// does not reuse a cached, previously invalid user-data document.\n\tmetaData := "instance-id: umbrel-vm-lab-02\nlocal-hostname: umbrel-vm-lab\n"
+	// Bump the NoCloud instance ID when provisioning changes so cloud-init
+	// does not reuse a cached, previously invalid user-data document.
+	metaData := "instance-id: umbrel-vm-lab-02\nlocal-hostname: umbrel-vm-lab\n"
 	prefix := "/" + token + "/"
 	mux.HandleFunc(prefix+"user-data", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/cloud-config")
