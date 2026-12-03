@@ -315,27 +315,45 @@ func verifySHA512(path, expected string) error {
 }
 
 func (l *Lab) downloadBase(ctx context.Context, destination string) error {
+	var expectedSHA512 string
+	if l.cfg.ImageSHA256 == "" {
+		var err error
+		expectedSHA512, err = l.expectedImageSHA512(ctx)
+		if err != nil { return err }
+	}
 	if l.cfg.ImageSHA256 != "" {
 		if err := verifySHA256(destination, l.cfg.ImageSHA256); err == nil { return nil }
-	} else if expected, err := l.expectedImageSHA512(ctx); err == nil {
-		if err := verifySHA512(destination, expected); err == nil { return nil }
-	}
+	} else if err := verifySHA512(destination, expectedSHA512); err == nil { return nil }
+
 	tmp := destination + ".download"
 	_ = os.Remove(tmp)
-	data, err := fetchHTTPS(ctx, l.cfg.ImageURL, 2<<30)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, l.cfg.ImageURL, nil)
+	if err != nil { return err }
+	client := &http.Client{Timeout: 20 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" { return errors.New("VM Lab image download redirected away from HTTPS") }
+		if len(via) >= 5 { return errors.New("too many VM Lab image redirects") }
+		return nil
+	}}
+	response, err := client.Do(request)
 	if err != nil { return fmt.Errorf("download Debian ARM64 cloud image: %w", err) }
-	if err := os.WriteFile(tmp, data, 0600); err != nil { _ = os.Remove(tmp); return err }
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK { return fmt.Errorf("download Debian ARM64 cloud image: HTTP %s", response.Status) }
+	if response.ContentLength > 2<<30 { return errors.New("VM Lab base image exceeds the 2 GiB safety limit") }
+	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil { return err }
+	written, copyErr := io.Copy(file, io.LimitReader(response.Body, (2<<30)+1))
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if copyErr != nil { _ = os.Remove(tmp); return copyErr }
+	if syncErr != nil { _ = os.Remove(tmp); return syncErr }
+	if closeErr != nil { _ = os.Remove(tmp); return closeErr }
+	if written > 2<<30 { _ = os.Remove(tmp); return errors.New("VM Lab base image exceeds the 2 GiB safety limit") }
 	if l.cfg.ImageSHA256 != "" {
 		err = verifySHA256(tmp, l.cfg.ImageSHA256)
 	} else {
-		var expected string
-		expected, err = l.expectedImageSHA512(ctx)
-		if err == nil { err = verifySHA512(tmp, expected) }
+		err = verifySHA512(tmp, expectedSHA512)
 	}
-	if err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("Debian ARM64 image checksum verification failed: %w", err)
-	}
+	if err != nil { _ = os.Remove(tmp); return fmt.Errorf("Debian ARM64 image checksum verification failed: %w", err) }
 	if err := os.Rename(tmp, destination); err != nil { _ = os.Remove(tmp); return err }
 	return nil
 }
