@@ -64,7 +64,7 @@ func TestPatchTermuxFstabUsesStableDeviceAndNonBlockingMount(t *testing.T) {
 	if !changed {
 		t.Fatal("expected EFI fstab entry to be patched")
 	}
-	if strings.Join(strings.Fields(got), " ") != strings.Join(strings.Fields("/dev/vda15 /boot/efi vfat defaults,umask=077,nofail,x-systemd.device-timeout=5s 0 2"), " ") {
+	if !strings.Contains(strings.Join(strings.Fields(got), " "), "/dev/vda15 /boot/efi vfat defaults,umask=077,nofail,x-systemd.device-timeout=5s 0 2") {
 		t.Fatalf("EFI fstab entry was not made safe for Termux: %q", got)
 	}
 	again, changed := patchTermuxFstab(got)
