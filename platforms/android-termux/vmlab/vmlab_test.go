@@ -92,10 +92,10 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 	lab := testLab(t)
 	userData := lab.cloudInitUserData("ssh-ed25519 AAAATEST vm-lab-test")
 	if strings.Contains(userData, lab.cfg.Home+"],") {
-		t.Fatal("cloud-init mkdir command has a trailing comma outside the YAML flow sequence")
+		t.Fatal("cloud-init mkdir command must not have a trailing comma")
 	}
-	if !strings.Contains(userData, "  - [mkdir, -p, "+lab.cfg.Home+"]\\n") {
-		t.Fatal("cloud-init mkdir command is missing or malformed")
+	if !strings.Contains(userData, "  - mkdir -p "+lab.cfg.Home+"\\n") {
+		t.Fatal("cloud-init mkdir shell command is missing or malformed")
 	}
 	for _, expected := range []string{
 		"#cloud-config",
