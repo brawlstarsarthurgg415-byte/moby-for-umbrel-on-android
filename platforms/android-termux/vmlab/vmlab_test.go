@@ -94,7 +94,7 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 	if strings.Contains(userData, lab.cfg.Home+"],") {
 		t.Fatal("cloud-init mkdir command must not have a trailing comma")
 	}
-	if !strings.Contains(userData, "  - mkdir -p "+lab.cfg.Home+"\\n") {
+	if !strings.Contains(userData, "  - mkdir -p "+lab.cfg.Home+"\n") {
 		t.Fatal("cloud-init mkdir shell command is missing or malformed")
 	}
 	for _, expected := range []string{
@@ -106,7 +106,7 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 		"docker.service.d/10-vm-lab.conf",
 		"tcp://0.0.0.0:2375",
 		"termuxhome " + lab.cfg.Home + " 9p",
-		"systemctl, enable, --now, docker",
+		"  - systemctl enable --now docker",
 	} {
 		if !strings.Contains(userData, expected) {
 			t.Fatalf("cloud-init user-data missing %q", expected)
