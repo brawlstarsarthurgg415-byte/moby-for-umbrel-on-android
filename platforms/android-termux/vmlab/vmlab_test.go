@@ -41,6 +41,21 @@ func TestNewRefusesToShareEntireTermuxHome(t *testing.T) {
 	if err == nil { t.Fatal("expected the entire Termux home to be rejected as a VM share") }
 }
 
+func TestImagePathsUseDedicatedGenericCloudDiskAndPreserveLegacyDisk(t *testing.T) {
+	lab := testLab(t)
+	base, overlay := lab.imagePaths()
+	if filepath.Base(base) != "debian-13-genericcloud-arm64-base.qcow2" {
+		t.Fatalf("unexpected Debian base image path: %s", base)
+	}
+	if filepath.Base(overlay) != "vm-lab-genericcloud.qcow2" {
+		t.Fatalf("unexpected VM overlay path: %s", overlay)
+	}
+	legacy := filepath.Join(lab.cfg.Root, "images", "vm-lab.qcow2")
+	if overlay == legacy {
+		t.Fatal("genericcloud migration must not overwrite the previous VM disk")
+	}
+}
+
 func TestPathInsideRequiresDescendant(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "umbrel-data")
 	child := filepath.Join(root, "app-data", "example")
@@ -140,7 +155,7 @@ func TestSeedMetadataHasInstanceID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "instance-id: umbrel-vm-lab-04") {
+	if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "instance-id: umbrel-vm-lab-05") {
 		t.Fatalf("invalid NoCloud metadata: status=%d body=%q", response.StatusCode, body)
 	}
 }
