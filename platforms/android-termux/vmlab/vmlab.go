@@ -547,11 +547,20 @@ func (l *Lab) firmwarePaths() (string, string, error) {
 	vars, err := firstFile([]string{
 		l.cfg.FirmwareVars,
 		filepath.Join(prefix, "share/qemu/edk2-aarch64-vars.fd"),
+		// Termux QEMU packages the matching 64 MiB ARM variable store under
+		// edk2-arm-vars.fd; the 768 KiB EDK2 AAVMF fallback is not compatible
+		// with the 64 MiB pflash code image above.
+		filepath.Join(prefix, "share/qemu/edk2-arm-vars.fd"),
 		filepath.Join(prefix, "share/AAVMF/AAVMF_VARS.fd"),
 		filepath.Join(prefix, "share/edk2/aarch64/QEMU_VARS.fd"),
 	})
 	if err != nil {
 		return "", "", fmt.Errorf("ARM64 UEFI variables firmware missing: %w", err)
+	}
+	codeInfo, codeErr := os.Stat(code)
+	varsInfo, varsErr := os.Stat(vars)
+	if codeErr != nil || varsErr != nil || codeInfo.Size() != varsInfo.Size() {
+		return "", "", fmt.Errorf("ARM64 UEFI pflash code/vars size mismatch: code=%s vars=%s", code, vars)
 	}
 	return code, vars, nil
 }
