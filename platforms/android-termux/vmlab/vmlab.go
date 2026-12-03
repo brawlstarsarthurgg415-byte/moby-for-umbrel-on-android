@@ -24,6 +24,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"go.yaml.in/yaml/v3"
 )
 
 const (
@@ -447,6 +449,15 @@ func (l *Lab) startSeedServer(publicKey string) (string, error) {
 	if err != nil { return "", err }
 	mux := http.NewServeMux()
 	userData := l.cloudInitUserData(publicKey)
+	// Validate the exact payload before exposing it to cloud-init. A malformed
+	// document otherwise fails inside the guest and leaves the VM half-provisioned.
+	var parsedUserData map[string]any
+	if err := yaml.Unmarshal([]byte(userData), &parsedUserData); err != nil {
+		return "", fmt.Errorf("validate VM Lab cloud-init user-data: %w", err)
+	}
+	if _, ok := parsedUserData["runcmd"].([]any); !ok {
+		return "", errors.New("validate VM Lab cloud-init user-data: runcmd must be a YAML sequence")
+	}
 	// Bump the NoCloud instance ID when provisioning changes so cloud-init\n\t// does not reuse a cached, previously invalid user-data document.\n\tmetaData := "instance-id: umbrel-vm-lab-02\nlocal-hostname: umbrel-vm-lab\n"
 	prefix := "/" + token + "/"
 	mux.HandleFunc(prefix+"user-data", func(w http.ResponseWriter, r *http.Request) {
