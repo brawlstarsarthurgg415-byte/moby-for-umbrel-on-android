@@ -235,38 +235,25 @@ func (l *Lab) preparedImagePath(source string) string {
 
 func patchTermuxFstab(content string) (string, bool) {
 	lines := strings.Split(content, "\n")
+	filtered := make([]string, 0, len(lines))
 	changed := false
-	for i, line := range lines {
+	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			filtered = append(filtered, line)
 			continue
 		}
 		fields := strings.Fields(trimmed)
-		if len(fields) < 4 || fields[1] != "/boot/efi" {
+		if len(fields) >= 2 && fields[1] == "/boot/efi" {
+			// QEMU boots the guest kernel directly; no EFI system partition
+			// is needed. growroot may consume the EFI partition when expanding
+			// the root filesystem, so retaining this mount blocks systemd.
+			changed = true
 			continue
 		}
-		fields[0] = "/dev/vda15"
-		options := strings.Split(fields[3], ",")
-		for _, required := range []string{"nofail", "x-systemd.device-timeout=5s"} {
-			found := false
-			for _, option := range options {
-				if option == required {
-					found = true
-					break
-				}
-			}
-			if !found {
-				options = append(options, required)
-			}
-		}
-		fields[3] = strings.Join(options, ",")
-		updated := strings.Join(fields, "\t")
-		if updated != lines[i] {
-			lines[i] = updated
-			changed = true
-		}
+		filtered = append(filtered, line)
 	}
-	return strings.Join(lines, "\n"), changed
+	return strings.Join(filtered, "\n"), changed
 }
 
 func largestGPTPartition(imagePath string) (uint64, uint64, error) {
@@ -683,7 +670,7 @@ func (l *Lab) startSeedServer(publicKey string) (string, error) {
 	}
 	// Bump the NoCloud instance ID when provisioning changes so cloud-init
 	// does not reuse a cached, previously invalid user-data document.
-	metaData := "instance-id: umbrel-vm-lab-06\nlocal-hostname: umbrel-vm-lab\n"
+	metaData := "instance-id: umbrel-vm-lab-07\nlocal-hostname: umbrel-vm-lab\n"
 	prefix := "/" + token + "/"
 	mux.HandleFunc(prefix+"user-data", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/cloud-config")
