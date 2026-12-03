@@ -38,7 +38,7 @@ func main() {
 	}
 	lab, err := vmlab.New(vmlab.Config{
 		Root: filepath.Join(*root, "vm-lab"),
-		Home: home,
+		Home: filepath.Join(home, "umbrel-data"),
 		RAMMiB: *ram,
 		CPUs: *cpus,
 		DiskGiB: *disk,
