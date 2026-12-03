@@ -57,15 +57,18 @@ func TestImagePathsUseDedicatedGenericCloudDiskAndPreserveLegacyDisk(t *testing.
 	}
 }
 
-func TestPatchTermuxFstabUsesStableDeviceAndNonBlockingMount(t *testing.T) {
+func TestPatchTermuxFstabRemovesUnusedEFIMount(t *testing.T) {
 	input := "PARTUUID=7e4300ff-2c38-4dc0-a539-97848c657495 / ext4 rw,discard 0 1\n" +
 		"PARTUUID=0a53e42e-39a1-455c-a935-30b69549585c /boot/efi vfat defaults,umask=077 0 2\n"
 	got, changed := patchTermuxFstab(input)
 	if !changed {
-		t.Fatal("expected EFI fstab entry to be patched")
+		t.Fatal("expected unused EFI fstab entry to be removed")
 	}
-	if !strings.Contains(strings.Join(strings.Fields(got), " "), "/dev/vda15 /boot/efi vfat defaults,umask=077,nofail,x-systemd.device-timeout=5s 0 2") {
-		t.Fatalf("EFI fstab entry was not made safe for Termux: %q", got)
+	if strings.Contains(got, "/boot/efi") {
+		t.Fatalf("EFI mount must not block direct-kernel QEMU boot: %q", got)
+	}
+	if !strings.Contains(got, "/ ext4 rw,discard 0 1") {
+		t.Fatalf("root filesystem entry was unexpectedly changed: %q", got)
 	}
 	again, changed := patchTermuxFstab(got)
 	if changed || again != got {
@@ -213,7 +216,7 @@ func TestSeedMetadataHasInstanceID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "instance-id: umbrel-vm-lab-06") {
+	if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "instance-id: umbrel-vm-lab-07") {
 		t.Fatalf("invalid NoCloud metadata: status=%d body=%q", response.StatusCode, body)
 	}
 }
