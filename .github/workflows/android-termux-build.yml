@@ -1,4 +1,4 @@
-name: Android Termux build probe
+name: VM Lab focused Android build
 
 on:
   workflow_dispatch:
@@ -31,7 +31,7 @@ permissions:
 
 jobs:
   build-dockerd-android:
-    name: Test compatibility adapter and cross-compile Android ARM64
+    name: Test VM Lab and Compose, then cross-compile Android ARM64
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -76,25 +76,17 @@ jobs:
 
       - name: Record binary metadata
         run: |
-          file dist/dockerd-android-arm64 dist/android-compat-probe dist/android-app-compat-probe dist/termux-engine-android-arm64 dist/tme-oci-pull-android-arm64 dist/termux-compose-android-arm64
-          ls -lh dist/dockerd-android-arm64 dist/android-compat-probe dist/android-app-compat-probe dist/termux-engine-android-arm64 dist/tme-oci-pull-android-arm64 dist/termux-compose-android-arm64
+          file dist/termux-engine-android-arm64 dist/termux-compose-android-arm64
+          ls -lh dist/termux-engine-android-arm64 dist/termux-compose-android-arm64
 
       - name: Upload Android ARM64 candidates
         uses: actions/upload-artifact@v4
         with:
           name: moby-android-termux-probe
           path: |
-            dist/dockerd-android-arm64
-            dist/android-compat-probe
-            dist/android-app-compat-probe
             dist/termux-engine-android-arm64
-            dist/tme-oci-pull-android-arm64
             dist/termux-compose-android-arm64
-            platforms/android-termux/engine/README.md
-            platforms/android-termux/oci/README.md
-            platforms/android-termux/probe.sh
-            platforms/android-termux/stack-audit.sh
-            platforms/android-termux/COMPATIBILITY.md
-            platforms/android-termux/TEST_MATRIX.md
+            platforms/android-termux/vmlab/README.md
+            platforms/android-termux/TERMUX_COMPOSE.md
           if-no-files-found: error
           retention-days: 7
