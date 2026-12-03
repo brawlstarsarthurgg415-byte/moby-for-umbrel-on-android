@@ -72,7 +72,7 @@ services:
 YAML
 REMOTE_PROJECT="$PROJECT"
 "${SSH[@]}" umbrel@127.0.0.1 "cd '$REMOTE_PROJECT' && docker compose up -d"
-"${SSH[@]}" umbrel@127.0.0.1 "cd '$REMOTE_PROJECT' && docker compose ps --services --filter status=running" | grep -qx smoke
+"${SSH[@]}" umbrel@127.0.0.1 "cd '$REMOTE_PROJECT' && docker compose ps --services --status running" | grep -qx smoke
 "${SSH[@]}" umbrel@127.0.0.1 "cd '$REMOTE_PROJECT' && docker compose down -v"
 
 echo "PASS: Debian ARM64 booted, Docker API answered, and guest Docker Compose started/stopped a container."
