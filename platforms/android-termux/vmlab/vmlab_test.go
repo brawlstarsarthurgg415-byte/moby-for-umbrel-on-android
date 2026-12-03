@@ -205,6 +205,7 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 		"docker.service.d/10-vm-lab.conf",
 		"tcp://0.0.0.0:2375",
 		"termuxhome " + lab.cfg.Home + " 9p",
+		"  - mount -a || true",
 		"  - systemctl enable --now docker",
 	} {
 		if !strings.Contains(userData, expected) {

@@ -818,7 +818,7 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		// Use plain shell-command scalars instead of YAML flow sequences. This
 		// avoids cloud-init parsing failures on the Debian ARM64 guest.
 		"  - mkdir -p " + l.cfg.Home,
-		"  - mount -a",
+		"  - mount -a || true",
 		"  - mkdir -p /usr/libexec/docker/cli-plugins",
 		"  - ln -sf /usr/bin/docker-compose /usr/libexec/docker/cli-plugins/docker-compose",
 		"  - systemctl daemon-reload",
