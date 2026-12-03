@@ -675,7 +675,7 @@ func (l *Lab) startSeedServer(publicKey string) (string, error) {
 	}
 	// Bump the NoCloud instance ID when provisioning changes so cloud-init
 	// does not reuse a cached, previously invalid user-data document.
-	metaData := "instance-id: umbrel-vm-lab-05\nlocal-hostname: umbrel-vm-lab\n"
+	metaData := "instance-id: umbrel-vm-lab-06\nlocal-hostname: umbrel-vm-lab\n"
 	prefix := "/" + token + "/"
 	mux.HandleFunc(prefix+"user-data", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/cloud-config")
