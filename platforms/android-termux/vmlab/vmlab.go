@@ -794,15 +794,6 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"disable_root: true",
 		"package_update: true",
 		"package_upgrade: false",
-		// Some Debian cloud-image revisions retain an EFI mount in fstab whose
-		// PARTUUID is absent from the resized qcow2 overlay. Remove that stale
-		// optional boot mount on every boot, before local service provisioning.
-		"bootcmd:",
-		"  - sed -i '\\|[[:space:]]/boot/efi[[:space:]]|{s|^[^[:space:]]*|/dev/vda15|;s|defaults,umask=077|defaults,umask=077,nofail,x-systemd.device-timeout=5s|;}' /etc/fstab",
-		"  - systemctl daemon-reload || true",
-		"  - systemctl reset-failed boot-efi.mount local-fs.target || true",
-		"  - systemctl start local-fs.target || true",
-		"  - systemctl default || true",
 		"packages:",
 		"  - docker.io",
 		"  - docker-compose",
@@ -823,13 +814,8 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"    content: |",
 		"      termuxhome " + l.cfg.Home + " 9p trans=virtio,version=9p2000.L,cache=loose,nofail,_netdev 0 0",
 		"runcmd:",
-		// Repeat the fstab cleanup in the final stage as a recovery guard, then
-		// mount the shared directory and enable the guest services.
-		"  - sed -i '\\|[[:space:]]/boot/efi[[:space:]]|{s|^[^[:space:]]*|/dev/vda15|;s|defaults,umask=077|defaults,umask=077,nofail,x-systemd.device-timeout=5s|;}' /etc/fstab",
-		"  - systemctl daemon-reload || true",
-		"  - systemctl reset-failed boot-efi.mount local-fs.target || true",
-		"  - systemctl start local-fs.target || true",
-		"  - systemctl default || true",
+		// The base image has its unused EFI fstab entry removed offline. Keep
+		// first-boot commands limited to share setup and service provisioning.
 		// Use plain shell-command scalars instead of YAML flow sequences. This
 		// avoids cloud-init parsing failures on the Debian ARM64 guest.
 		"  - mkdir -p " + l.cfg.Home,
@@ -870,7 +856,7 @@ func (l *Lab) createSeedISO(publicKey string) (string, error) {
 	}
 	files := map[string]string{
 		"user-data":      userData,
-		"meta-data":      "instance-id: umbrel-vm-lab-09\nlocal-hostname: umbrel-vm-lab\n",
+		"meta-data":      "instance-id: umbrel-vm-lab-10\nlocal-hostname: umbrel-vm-lab\n",
 		"network-config": networkConfig,
 	}
 	for name, contents := range files {

@@ -202,12 +202,6 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 		"ssh-ed25519 AAAATEST vm-lab-test",
 		"docker.io",
 		"docker-compose",
-		"bootcmd:",
-		"sed -i '\\|[[:space:]]/boot/efi[[:space:]]|{s|^[^[:space:]]*|/dev/vda15|;s|defaults,umask=077|defaults,umask=077,nofail,x-systemd.device-timeout=5s|;}' /etc/fstab",
-		"systemctl daemon-reload",
-		"systemctl reset-failed boot-efi.mount local-fs.target",
-		"systemctl start local-fs.target",
-		"systemctl default",
 		"docker.service.d/10-vm-lab.conf",
 		"tcp://0.0.0.0:2375",
 		"termuxhome " + lab.cfg.Home + " 9p",
@@ -216,6 +210,9 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 		if !strings.Contains(userData, expected) {
 			t.Fatalf("cloud-init user-data missing %q", expected)
 		}
+	}
+	if strings.Contains(userData, "bootcmd:") || strings.Contains(userData, "systemctl default") {
+		t.Fatal("cloud-init must not re-enter the systemd default target during init-local")
 	}
 }
 
@@ -242,7 +239,7 @@ func TestNoCloudSeedContainsLocalMetadataAndDHCPNetworkConfig(t *testing.T) {
 		}
 	}
 	for name, expected := range map[string]string{
-		"meta-data":      "instance-id: umbrel-vm-lab-09",
+		"meta-data":      "instance-id: umbrel-vm-lab-10",
 		"network-config": "name: eth0\n    subnets:\n      - type: dhcp",
 	} {
 		data, err := os.ReadFile(filepath.Join(lab.cfg.Root, "runtime", "cidata", name))
