@@ -2,10 +2,11 @@ package vmlab
 
 import (
 	"encoding/binary"
-"io"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,14 +15,18 @@ import (
 func testLab(t *testing.T) *Lab {
 	t.Helper()
 	termuxHome, err := os.UserHomeDir()
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	sharedData, err := os.MkdirTemp(termuxHome, ".umbrel-vm-lab-test-")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = os.RemoveAll(sharedData) })
 	lab, err := New(Config{
-		Root: filepath.Join(t.TempDir(), "lab"),
-		Home: sharedData,
-		ImageURL: defaultImageURL,
+		Root:        filepath.Join(t.TempDir(), "lab"),
+		Home:        sharedData,
+		ImageURL:    defaultImageURL,
 		ImageSHA256: "",
 	})
 	if err != nil {
@@ -32,14 +37,18 @@ func testLab(t *testing.T) *Lab {
 
 func TestNewRefusesToShareEntireTermuxHome(t *testing.T) {
 	home, err := os.UserHomeDir()
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, err = New(Config{
-		Root: filepath.Join(t.TempDir(), "lab"),
-		Home: home,
-		ImageURL: defaultImageURL,
+		Root:        filepath.Join(t.TempDir(), "lab"),
+		Home:        home,
+		ImageURL:    defaultImageURL,
 		ImageSHA256: "",
 	})
-	if err == nil { t.Fatal("expected the entire Termux home to be rejected as a VM share") }
+	if err == nil {
+		t.Fatal("expected the entire Termux home to be rejected as a VM share")
+	}
 }
 
 func TestImagePathsUseDedicatedGenericCloudDiskAndPreserveLegacyDisk(t *testing.T) {
@@ -120,36 +129,50 @@ func TestLargestGPTPartition(t *testing.T) {
 func TestPathInsideRequiresDescendant(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "umbrel-data")
 	child := filepath.Join(root, "app-data", "example")
-	if !pathInside(root, child) { t.Fatal("expected child path inside share") }
-	if pathInside(root, filepath.Join(filepath.Dir(root), "private")) { t.Fatal("private sibling must be outside share") }
+	if !pathInside(root, child) {
+		t.Fatal("expected child path inside share")
+	}
+	if pathInside(root, filepath.Join(filepath.Dir(root), "private")) {
+		t.Fatal("private sibling must be outside share")
+	}
 }
 
 func TestNewRejectsSymlinkEscapingTermuxHome(t *testing.T) {
 	termuxHome, err := os.UserHomeDir()
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	parent, err := os.MkdirTemp(termuxHome, ".umbrel-vm-lab-link-test-")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = os.RemoveAll(parent) })
 	outside := t.TempDir()
 	link := filepath.Join(parent, "share")
-	if err := os.Symlink(outside, link); err != nil { t.Fatal(err) }
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
 	_, err = New(Config{
-		Root: filepath.Join(t.TempDir(), "lab"),
-		Home: link,
-		ImageURL: defaultImageURL,
+		Root:        filepath.Join(t.TempDir(), "lab"),
+		Home:        link,
+		ImageURL:    defaultImageURL,
 		ImageSHA256: "",
 	})
-	if err == nil { t.Fatal("expected a symlink escaping Termux HOME to be rejected") }
+	if err == nil {
+		t.Fatal("expected a symlink escaping Termux HOME to be rejected")
+	}
 }
 
 func TestNewRejectsShareOutsideTermuxHome(t *testing.T) {
 	_, err := New(Config{
-		Root: filepath.Join(t.TempDir(), "lab"),
-		Home: filepath.Join(t.TempDir(), "private-share"),
-		ImageURL: defaultImageURL,
+		Root:        filepath.Join(t.TempDir(), "lab"),
+		Home:        filepath.Join(t.TempDir(), "private-share"),
+		ImageURL:    defaultImageURL,
 		ImageSHA256: "",
 	})
-	if err == nil { t.Fatal("expected an external host directory to be rejected as the VM share") }
+	if err == nil {
+		t.Fatal("expected an external host directory to be rejected as the VM share")
+	}
 }
 
 func TestNewRejectsUnsafeImageSourceAndDigest(t *testing.T) {
@@ -196,28 +219,35 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 	}
 }
 
-func TestSeedMetadataHasInstanceID(t *testing.T) {
+func TestNoCloudSeedContainsLocalMetadataAndDHCPNetworkConfig(t *testing.T) {
 	lab := testLab(t)
-	seedURL, err := lab.startSeedServer("ssh-ed25519 AAAATEST vm-lab-test")
+	seedISO, err := lab.createSeedISO("ssh-ed25519 AAAATEST vm-lab-test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lab.stopSeedServer()
-
-	// 10.0.2.2 is the QEMU guest alias. The host-side unit test must
-	// reach the same listener through loopback while preserving its port.
-	hostSeedURL := strings.Replace(seedURL, "10.0.2.2", "127.0.0.1", 1)
-	response, err := http.Get(hostSeedURL + "meta-data")
-	if err != nil {
-		t.Fatal(err)
+	if info, err := os.Stat(seedISO); err != nil || info.Size() == 0 {
+		t.Fatalf("NoCloud seed ISO missing or empty: info=%v err=%v", info, err)
 	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(response.Body)
+	listing, err := exec.Command("xorriso", "-indev", seedISO, "-ls", "/").CombinedOutput()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("inspect NoCloud seed ISO: %v: %s", err, listing)
 	}
-	if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "instance-id: umbrel-vm-lab-07") {
-		t.Fatalf("invalid NoCloud metadata: status=%d body=%q", response.StatusCode, body)
+	for _, name := range []string{"user-data", "meta-data", "network-config"} {
+		if !strings.Contains(string(listing), name) {
+			t.Fatalf("NoCloud ISO is missing %s: %s", name, listing)
+		}
+	}
+	for name, expected := range map[string]string{
+		"meta-data":      "instance-id: umbrel-vm-lab-08",
+		"network-config": "name: eth0\n    subnets:\n      - type: dhcp",
+	} {
+		data, err := os.ReadFile(filepath.Join(lab.cfg.Root, "runtime", "cidata", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(data), expected) {
+			t.Fatalf("NoCloud %s missing %q: %s", name, expected, data)
+		}
 	}
 }
 
@@ -227,7 +257,7 @@ func TestQemuArgumentsUseOnePersistentGuestAndLoopbackControlPorts(t *testing.T)
 		"/firmware/code.fd",
 		"/lab/vars.fd",
 		"/lab/vm-lab.qcow2",
-		"http://10.0.2.2:9999/token/",
+		"/lab/runtime/cidata.iso",
 	), " ")
 	for _, expected := range []string{
 		"virt,accel=tcg",
@@ -237,7 +267,10 @@ func TestQemuArgumentsUseOnePersistentGuestAndLoopbackControlPorts(t *testing.T)
 		"hostfwd=tcp:127.0.0.1:2376-:2375",
 		"mount_tag=termuxhome",
 		"security_model=none",
-		"ds=nocloud-net;s=http://10.0.2.2:9999/token/",
+		"ds=nocloud",
+		"file=/lab/runtime/cidata.iso",
+		"drive=cidata",
+		"virtio-blk-device,drive=cidata",
 		"vm-lab.qcow2",
 	} {
 		if !strings.Contains(args, expected) {
