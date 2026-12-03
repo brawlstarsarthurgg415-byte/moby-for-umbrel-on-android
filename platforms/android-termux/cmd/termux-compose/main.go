@@ -306,23 +306,26 @@ func projectNeedsVMLab(p *compose.Project) bool {
 
 var composeVariablePattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)}`)
 
+var vmLabDefaultEnvironment = map[string]bool{
+	"UMBREL_DATA_DIR": true,
+	"UMBREL_DOMAIN": true,
+	"DEVICE_HOSTNAME": true,
+	"BITCOIN_NETWORK": true,
+	"TOR_PROXY_IP": true,
+	"TOR_PROXY_PORT": true,
+	"TOR_PASSWORD": true,
+	"TOR_HASHED_PASSWORD": true,
+	"REMOTE_TOR_ACCESS": true,
+	"NETWORK_IP": true,
+	"GATEWAY_IP": true,
+}
+
 func vmLabEnvironment(o opts) (map[string]string, error) {
 	// Forward only variables actually referenced by the Compose documents.
 	// Passing the entire Termux environment would unnecessarily expose unrelated
 	// process credentials to the guest Docker daemon.
-	referenced := map[string]bool{
-		"UMBREL_DATA_DIR": true,
-		"UMBREL_DOMAIN": true,
-		"DEVICE_HOSTNAME": true,
-		"BITCOIN_NETWORK": true,
-		"TOR_PROXY_IP": true,
-		"TOR_PROXY_PORT": true,
-		"TOR_PASSWORD": true,
-		"TOR_HASHED_PASSWORD": true,
-		"REMOTE_TOR_ACCESS": true,
-		"NETWORK_IP": true,
-		"GATEWAY_IP": true,
-	}
+	referenced := make(map[string]bool, len(vmLabDefaultEnvironment))
+	for key := range vmLabDefaultEnvironment { referenced[key] = true }
 	for _, filename := range o.files {
 		data, err := os.ReadFile(filename)
 		if err != nil { return nil, fmt.Errorf("read Compose file %s for environment selection: %w", filename, err) }
