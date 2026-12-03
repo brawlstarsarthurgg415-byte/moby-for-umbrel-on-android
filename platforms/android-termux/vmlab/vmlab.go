@@ -315,15 +315,19 @@ func verifySHA512(path, expected string) error {
 }
 
 func (l *Lab) downloadBase(ctx context.Context, destination string) error {
+	checksumPath := destination + ".sha512"
 	var expectedSHA512 string
+	if l.cfg.ImageSHA256 != "" {
+		if err := verifySHA256(destination, l.cfg.ImageSHA256); err == nil { return nil }
+	} else if checksum, err := os.ReadFile(checksumPath); err == nil {
+		expectedSHA512 = strings.TrimSpace(string(checksum))
+		if len(expectedSHA512) == 128 && verifySHA512(destination, expectedSHA512) == nil { return nil }
+	}
 	if l.cfg.ImageSHA256 == "" {
 		var err error
 		expectedSHA512, err = l.expectedImageSHA512(ctx)
 		if err != nil { return err }
 	}
-	if l.cfg.ImageSHA256 != "" {
-		if err := verifySHA256(destination, l.cfg.ImageSHA256); err == nil { return nil }
-	} else if err := verifySHA512(destination, expectedSHA512); err == nil { return nil }
 
 	tmp := destination + ".download"
 	_ = os.Remove(tmp)
@@ -355,6 +359,9 @@ func (l *Lab) downloadBase(ctx context.Context, destination string) error {
 	}
 	if err != nil { _ = os.Remove(tmp); return fmt.Errorf("Debian ARM64 image checksum verification failed: %w", err) }
 	if err := os.Rename(tmp, destination); err != nil { _ = os.Remove(tmp); return err }
+	if l.cfg.ImageSHA256 == "" {
+		if err := os.WriteFile(checksumPath, []byte(expectedSHA512+"\n"), 0600); err != nil { return fmt.Errorf("save Debian image checksum: %w", err) }
+	}
 	return nil
 }
 
