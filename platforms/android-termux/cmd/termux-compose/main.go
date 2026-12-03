@@ -321,22 +321,22 @@ var vmLabDefaultEnvironment = map[string]bool{
 }
 
 func vmLabEnvironment(o opts) (map[string]string, error) {
-	// Forward only variables actually referenced by the Compose documents.
+	// Forward only variables actually envAllowlist by the Compose documents.
 	// Passing the entire Termux environment would unnecessarily expose unrelated
 	// process credentials to the guest Docker daemon.
-	referenced := make(map[string]bool, len(vmLabDefaultEnvironment))
-	for key := range vmLabDefaultEnvironment { referenced[key] = true }
+	envAllowlist := make(map[string]bool, len(vmLabDefaultEnvironment))
+	for key := range vmLabDefaultEnvironment { envAllowlist[key] = true }
 	for _, filename := range o.files {
 		data, err := os.ReadFile(filename)
 		if err != nil { return nil, fmt.Errorf("read Compose file %s for environment selection: %w", filename, err) }
 		for _, match := range composeVariablePattern.FindAllSubmatch(data, -1) {
-			if len(match) > 1 { referenced[string(match[1])] = true }
+			if len(match) > 1 { envAllowlist[string(match[1])] = true }
 		}
 	}
 	env := make(map[string]string)
 	for _, entry := range os.Environ() {
 		key, value, _ := strings.Cut(entry, "=")
-		if referenced[key] {
+		if envAllowlist[key] {
 			env[key] = value
 		}
 	}
