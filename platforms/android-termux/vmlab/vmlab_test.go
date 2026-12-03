@@ -99,7 +99,6 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 	}
 	for _, expected := range []string{
 		"#cloud-config",
-		"instance-id: umbrel-vm-lab-02",
 		"ssh_authorized_keys:",
 		"ssh-ed25519 AAAATEST vm-lab-test",
 		"docker.io",
@@ -112,6 +111,28 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 		if !strings.Contains(userData, expected) {
 			t.Fatalf("cloud-init user-data missing %q", expected)
 		}
+	}
+}
+
+func TestSeedMetadataHasInstanceID(t *testing.T) {
+	lab := testLab(t)
+	seedURL, err := lab.startSeedServer("ssh-ed25519 AAAATEST vm-lab-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lab.stopSeedServer()
+
+	response, err := http.Get(seedURL + "meta-data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "instance-id: umbrel-vm-lab-02") {
+		t.Fatalf("invalid NoCloud metadata: status=%d body=%q", response.StatusCode, body)
 	}
 }
 
