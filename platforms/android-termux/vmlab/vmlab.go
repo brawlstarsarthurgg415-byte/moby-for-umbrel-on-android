@@ -410,6 +410,10 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		// optional boot mount on every boot, before local service provisioning.
 		"bootcmd:",
 		"  - sed -i '\\|[[:space:]]/boot/efi[[:space:]]|d' /etc/fstab",
+		"  - systemctl daemon-reload || true",
+		"  - systemctl reset-failed boot-efi.mount local-fs.target || true",
+		"  - systemctl start local-fs.target || true",
+		"  - systemctl default || true",
 		"packages:",
 		"  - docker.io",
 		"  - docker-compose",
@@ -433,6 +437,10 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		// Repeat the fstab cleanup in the final stage as a recovery guard, then
 		// mount the shared directory and enable the guest services.
 		"  - sed -i '\\|[[:space:]]/boot/efi[[:space:]]|d' /etc/fstab",
+		"  - systemctl daemon-reload || true",
+		"  - systemctl reset-failed boot-efi.mount local-fs.target || true",
+		"  - systemctl start local-fs.target || true",
+		"  - systemctl default || true",
 		// Use plain shell-command scalars instead of YAML flow sequences. This
 		// avoids cloud-init parsing failures on the Debian ARM64 guest.
 		"  - mkdir -p " + l.cfg.Home,
@@ -468,7 +476,7 @@ func (l *Lab) startSeedServer(publicKey string) (string, error) {
 	}
 	// Bump the NoCloud instance ID when provisioning changes so cloud-init
 	// does not reuse a cached, previously invalid user-data document.
-	metaData := "instance-id: umbrel-vm-lab-03\nlocal-hostname: umbrel-vm-lab\n"
+	metaData := "instance-id: umbrel-vm-lab-04\nlocal-hostname: umbrel-vm-lab\n"
 	prefix := "/" + token + "/"
 	mux.HandleFunc(prefix+"user-data", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/cloud-config")
