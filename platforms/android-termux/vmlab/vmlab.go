@@ -317,6 +317,11 @@ func largestGPTPartition(imagePath string) (uint64, uint64, error) {
 	if bestCount == 0 {
 		return 0, 0, errors.New("Debian image has no usable root partition")
 	}
+	// Debian cloud images align partitions to 1 MiB; larger dd blocks avoid
+	// millions of tiny 512-byte operations on Android shared storage.
+	if bestStart%2048 != 0 || bestCount%2048 != 0 {
+		return 0, 0, errors.New("Debian root partition is not aligned to 1 MiB")
+	}
 	return bestStart, bestCount, nil
 }
 
@@ -379,7 +384,7 @@ func (l *Lab) prepareBaseImage(ctx context.Context, source string) (string, erro
 	if err != nil {
 		return "", err
 	}
-	if err := runImageCommand(ctx, "dd", "if="+raw, "of="+rootfs, "bs=512", "skip="+strconv.FormatUint(start, 10), "count="+strconv.FormatUint(count, 10), "conv=sparse", "status=none"); err != nil {
+	if err := runImageCommand(ctx, "dd", "if="+raw, "of="+rootfs, "bs=1M", "skip="+strconv.FormatUint(start/2048, 10), "count="+strconv.FormatUint(count/2048, 10), "conv=sparse", "status=none"); err != nil {
 		return "", fmt.Errorf("extract Debian root partition for fstab preparation: %w", err)
 	}
 	if err := runImageCommand(ctx, "debugfs", "-R", "dump /etc/fstab "+fstabSource, rootfs); err != nil {
@@ -405,7 +410,7 @@ func (l *Lab) prepareBaseImage(ctx context.Context, source string) (string, erro
 				return "", fmt.Errorf("patch Debian /etc/fstab for Termux: %w", err)
 			}
 		}
-		if err := runImageCommand(ctx, "dd", "if="+rootfs, "of="+raw, "bs=512", "seek="+strconv.FormatUint(start, 10), "conv=notrunc,sparse", "status=none"); err != nil {
+		if err := runImageCommand(ctx, "dd", "if="+rootfs, "of="+raw, "bs=1M", "seek="+strconv.FormatUint(start/2048, 10), "conv=notrunc,sparse", "status=none"); err != nil {
 			return "", fmt.Errorf("write patched Debian root partition: %w", err)
 		}
 	}
