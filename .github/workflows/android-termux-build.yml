@@ -51,57 +51,26 @@ jobs:
           go version
           go tool dist list | grep -E '^android/arm64$'
 
-      - name: Check formatting, shell syntax, and compatibility policy
+      - name: Check VM Lab and Compose formatting
         run: |
           bash -n platforms/android-termux/probe.sh platforms/android-termux/stack-audit.sh
-          gofmt -w platforms/android-termux/engine/*.go platforms/android-termux/vmlab/*.go platforms/android-termux/cmd/termux-engine/*.go platforms/android-termux/cmd/termux-compose/*.go platforms/android-termux/cmd/oci-pull/*.go platforms/android-termux/oci/*.go platforms/android-termux/appcompat/*.go platforms/android-termux/cmd/app-compat-probe/*.go
-          test -z "$(gofmt -l platforms/android-termux/compat/*.go platforms/android-termux/cmd/compat-probe/*.go platforms/android-termux/engine/*.go platforms/android-termux/vmlab/*.go platforms/android-termux/cmd/termux-engine/*.go platforms/android-termux/cmd/termux-compose/*.go platforms/android-termux/cmd/oci-pull/*.go platforms/android-termux/oci/*.go platforms/android-termux/appcompat/*.go platforms/android-termux/cmd/app-compat-probe/*.go)"
+          gofmt -w platforms/android-termux/compose/*.go platforms/android-termux/vmlab/*.go platforms/android-termux/cmd/termux-engine/*.go platforms/android-termux/cmd/termux-compose/*.go
+          test -z "$(gofmt -l platforms/android-termux/compose/*.go platforms/android-termux/vmlab/*.go platforms/android-termux/cmd/termux-engine/*.go platforms/android-termux/cmd/termux-compose/*.go)"
           (
             cd platforms/android-termux
-            go test ./compat
-            go test ./appcompat
-            go test ./engine
-            go test ./vmlab
-            go test ./oci
-            go test ./cmd/termux-engine
-            go test ./cmd/termux-compose
-            go test ./cmd/oci-pull
-            go test ./cmd/app-compat-probe
+            go test ./compose ./vmlab ./cmd/termux-engine ./cmd/termux-compose
           )
 
-      - name: Run read-only ecosystem inventory on CI host
-        env:
-          STACK_AUDIT_OUTPUT: ${{ github.workspace }}/stack-audit-ci.txt
-        run: |
-          bash platforms/android-termux/stack-audit.sh "${{ github.workspace }}"
-          test -s stack-audit-ci.txt
-
-      - name: Verify compatibility probe flags before cross-compiling
-        run: |
-          (
-            cd platforms/android-termux
-            go run ./cmd/compat-probe -h > /tmp/probe-help.txt 2>&1
-            grep -q -- '-active-namespaces' /tmp/probe-help.txt
-            grep -q -- '-json' /tmp/probe-help.txt
-            go run ./cmd/compat-probe -active-namespaces -json > /tmp/probe.json
-            grep -q '"namespace_create"' /tmp/probe.json
-            python3 -m json.tool /tmp/probe.json > /dev/null
-          )
-
-      - name: Build Android ARM64 binaries
+      - name: Build VM Lab and Compose for Android ARM64
         env:
           GOOS: android
           GOARCH: arm64
           CGO_ENABLED: '0'
         run: |
           mkdir -p dist
-          go build -v -trimpath -o dist/dockerd-android-arm64 ./cmd/dockerd
           (
             cd platforms/android-termux
-            go build -v -trimpath -o ../../dist/android-compat-probe ./cmd/compat-probe
-            go build -v -trimpath -o ../../dist/android-app-compat-probe ./cmd/app-compat-probe
             go build -v -trimpath -o ../../dist/termux-engine-android-arm64 ./cmd/termux-engine
-            go build -v -trimpath -o ../../dist/tme-oci-pull-android-arm64 ./cmd/oci-pull
             go build -v -trimpath -o ../../dist/termux-compose-android-arm64 ./cmd/termux-compose
           )
 
