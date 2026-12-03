@@ -870,7 +870,7 @@ func (l *Lab) createSeedISO(publicKey string) (string, error) {
 	}
 	files := map[string]string{
 		"user-data":      userData,
-		"meta-data":      "instance-id: umbrel-vm-lab-08\nlocal-hostname: umbrel-vm-lab\n",
+		"meta-data":      "instance-id: umbrel-vm-lab-09\nlocal-hostname: umbrel-vm-lab\n",
 		"network-config": networkConfig,
 	}
 	for name, contents := range files {
@@ -883,7 +883,7 @@ func (l *Lab) createSeedISO(publicKey string) (string, error) {
 	_ = os.Remove(tmpISO)
 	cmd := exec.Command("xorriso",
 		"-outdev", "stdio:"+tmpISO,
-		"-volid", "CIDATA",
+		"-volid", "cidata",
 		"-map", filepath.Join(seedDir, "user-data"), "/user-data",
 		"-map", filepath.Join(seedDir, "meta-data"), "/meta-data",
 		"-map", filepath.Join(seedDir, "network-config"), "/network-config",

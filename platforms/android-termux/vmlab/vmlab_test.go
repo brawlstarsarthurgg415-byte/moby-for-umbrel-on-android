@@ -232,13 +232,17 @@ func TestNoCloudSeedContainsLocalMetadataAndDHCPNetworkConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("inspect NoCloud seed ISO: %v: %s", err, listing)
 	}
+	volume, err := exec.Command("xorriso", "-indev", seedISO, "-pvd_info").CombinedOutput()
+	if err != nil || !strings.Contains(string(volume), "Volume id    : 'cidata'") {
+		t.Fatalf("NoCloud seed ISO must use the exact lowercase cidata volume label: err=%v output=%s", err, volume)
+	}
 	for _, name := range []string{"user-data", "meta-data", "network-config"} {
 		if !strings.Contains(string(listing), name) {
 			t.Fatalf("NoCloud ISO is missing %s: %s", name, listing)
 		}
 	}
 	for name, expected := range map[string]string{
-		"meta-data":      "instance-id: umbrel-vm-lab-08",
+		"meta-data":      "instance-id: umbrel-vm-lab-09",
 		"network-config": "name: eth0\n    subnets:\n      - type: dhcp",
 	} {
 		data, err := os.ReadFile(filepath.Join(lab.cfg.Root, "runtime", "cidata", name))
