@@ -447,7 +447,7 @@ func (l *Lab) startSeedServer(publicKey string) (string, error) {
 	if err != nil { return "", err }
 	mux := http.NewServeMux()
 	userData := l.cloudInitUserData(publicKey)
-	metaData := "instance-id: umbrel-vm-lab-01\nlocal-hostname: umbrel-vm-lab\n"
+	// Bump the NoCloud instance ID when provisioning changes so cloud-init\n\t// does not reuse a cached, previously invalid user-data document.\n\tmetaData := "instance-id: umbrel-vm-lab-02\nlocal-hostname: umbrel-vm-lab\n"
 	prefix := "/" + token + "/"
 	mux.HandleFunc(prefix+"user-data", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/cloud-config")
