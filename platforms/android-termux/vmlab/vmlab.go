@@ -29,8 +29,8 @@ import (
 )
 
 const (
-	defaultImageURL = "https://cloudfront.debian.net/cdimage/cloud/trixie/daily/latest/debian-13-genericcloud-arm64-daily.qcow2"
-	defaultImageManifestURL = "https://cloudfront.debian.net/cdimage/cloud/trixie/daily/latest/SHA512SUMS"
+	defaultImageURL = "https://cdimage.debian.org/cdimage/cloud/trixie/daily/latest/debian-13-genericcloud-arm64-daily.qcow2"
+	defaultImageManifestURL = "https://cdimage.debian.org/cdimage/cloud/trixie/daily/latest/SHA512SUMS"
 	dockerGuestAddr = "127.0.0.1:2376"
 	defaultRAMMiB = 1024
 	defaultCPUs = 2
