@@ -260,8 +260,11 @@ func patchTermuxFstab(content string) (string, bool) {
 			}
 		}
 		fields[3] = strings.Join(options, ",")
-		lines[i] = strings.Join(fields, "\t")
-		changed = true
+		updated := strings.Join(fields, "\t")
+		if updated != lines[i] {
+			lines[i] = updated
+			changed = true
+		}
 	}
 	return strings.Join(lines, "\n"), changed
 }
