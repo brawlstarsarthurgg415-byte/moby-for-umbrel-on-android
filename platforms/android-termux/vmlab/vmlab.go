@@ -354,7 +354,7 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"    content: |",
 		"      termuxhome " + l.cfg.Home + " 9p trans=virtio,version=9p2000.L,cache=loose,nofail,_netdev 0 0",
 		"runcmd:",
-		"  - [mkdir, -p, " + l.cfg.Home + "],
+		"  - [mkdir, -p, " + l.cfg.Home + "],\n",
 		"  - [mount, -a]",
 		"  - [mkdir, -p, /usr/libexec/docker/cli-plugins]",
 		"  - [ln, -sf, /usr/bin/docker-compose, /usr/libexec/docker/cli-plugins/docker-compose]",
@@ -939,7 +939,30 @@ func (l *Lab) Handler() http.Handler {
 		if !status.Ready { code = http.StatusServiceUnavailable }
 		writeJSON(w, code, status)
 	})
-	mux.HandleFunc("/vm-lab/status", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, http.StatusOK, l.Status()) })
+	mux.HandleFunc("/vm-lab/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet { http.Error(w, "method not allowed", http.StatusMethodNotAllowed); return }
+		writeJSON(w, http.StatusOK, l.Status())
+	})
+	mux.HandleFunc("/vm-lab/start", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost { http.Error(w, "method not allowed", http.StatusMethodNotAllowed); return }
+		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Minute)
+		defer cancel()
+		if err := l.Start(ctx); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, l.Status())
+	})
+	mux.HandleFunc("/vm-lab/stop", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost { http.Error(w, "method not allowed", http.StatusMethodNotAllowed); return }
+		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+		defer cancel()
+		if err := l.Stop(ctx); err != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, l.Status())
+	})
 	mux.HandleFunc("/vm-lab/forward", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost { http.Error(w, "method not allowed", http.StatusMethodNotAllowed); return }
 		var input struct {
