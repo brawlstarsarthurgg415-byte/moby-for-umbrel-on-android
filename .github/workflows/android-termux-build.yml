@@ -56,15 +56,18 @@ jobs:
           bash -n platforms/android-termux/probe.sh platforms/android-termux/stack-audit.sh
           gofmt -w platforms/android-termux/engine/*.go platforms/android-termux/vmlab/*.go platforms/android-termux/cmd/termux-engine/*.go platforms/android-termux/cmd/termux-compose/*.go platforms/android-termux/cmd/oci-pull/*.go platforms/android-termux/oci/*.go platforms/android-termux/appcompat/*.go platforms/android-termux/cmd/app-compat-probe/*.go
           test -z "$(gofmt -l platforms/android-termux/compat/*.go platforms/android-termux/cmd/compat-probe/*.go platforms/android-termux/engine/*.go platforms/android-termux/vmlab/*.go platforms/android-termux/cmd/termux-engine/*.go platforms/android-termux/cmd/termux-compose/*.go platforms/android-termux/cmd/oci-pull/*.go platforms/android-termux/oci/*.go platforms/android-termux/appcompat/*.go platforms/android-termux/cmd/app-compat-probe/*.go)"
-          go test ./platforms/android-termux/compat
-          go test ./platforms/android-termux/appcompat
-          go test ./platforms/android-termux/engine
-          go test ./platforms/android-termux/vmlab
-          go test ./platforms/android-termux/oci
-          go test ./platforms/android-termux/cmd/termux-engine
-          go test ./platforms/android-termux/cmd/termux-compose
-          go test ./platforms/android-termux/cmd/oci-pull
-          go test ./platforms/android-termux/cmd/app-compat-probe
+          (
+            cd platforms/android-termux
+            go test ./compat
+            go test ./appcompat
+            go test ./engine
+            go test ./vmlab
+            go test ./oci
+            go test ./cmd/termux-engine
+            go test ./cmd/termux-compose
+            go test ./cmd/oci-pull
+            go test ./cmd/app-compat-probe
+          )
 
       - name: Run read-only ecosystem inventory on CI host
         env:
@@ -75,12 +78,15 @@ jobs:
 
       - name: Verify compatibility probe flags before cross-compiling
         run: |
-          go run ./platforms/android-termux/cmd/compat-probe -h > /tmp/probe-help.txt 2>&1
-          grep -q -- '-active-namespaces' /tmp/probe-help.txt
-          grep -q -- '-json' /tmp/probe-help.txt
-          go run ./platforms/android-termux/cmd/compat-probe -active-namespaces -json > /tmp/probe.json
-          grep -q '"namespace_create"' /tmp/probe.json
-          python3 -m json.tool /tmp/probe.json > /dev/null
+          (
+            cd platforms/android-termux
+            go run ./cmd/compat-probe -h > /tmp/probe-help.txt 2>&1
+            grep -q -- '-active-namespaces' /tmp/probe-help.txt
+            grep -q -- '-json' /tmp/probe-help.txt
+            go run ./cmd/compat-probe -active-namespaces -json > /tmp/probe.json
+            grep -q '"namespace_create"' /tmp/probe.json
+            python3 -m json.tool /tmp/probe.json > /dev/null
+          )
 
       - name: Build Android ARM64 binaries
         env:
@@ -90,11 +96,15 @@ jobs:
         run: |
           mkdir -p dist
           go build -v -trimpath -o dist/dockerd-android-arm64 ./cmd/dockerd
-          go build -v -trimpath -o dist/android-compat-probe ./platforms/android-termux/cmd/compat-probe
-          go build -v -trimpath -o dist/android-app-compat-probe ./platforms/android-termux/cmd/app-compat-probe
-          go build -v -trimpath -o dist/termux-engine-android-arm64 ./platforms/android-termux/cmd/termux-engine
-          go build -v -trimpath -o dist/tme-oci-pull-android-arm64 ./platforms/android-termux/cmd/oci-pull
-          go build -v -trimpath -o dist/termux-compose-android-arm64 ./platforms/android-termux/cmd/termux-compose
+          go build -v -trimpath -o dist/dockerd-android-arm64 ./cmd/dockerd
+          (
+            cd platforms/android-termux
+            go build -v -trimpath -o ../../dist/android-compat-probe ./cmd/compat-probe
+            go build -v -trimpath -o ../../dist/android-app-compat-probe ./cmd/app-compat-probe
+            go build -v -trimpath -o ../../dist/termux-engine-android-arm64 ./cmd/termux-engine
+            go build -v -trimpath -o ../../dist/tme-oci-pull-android-arm64 ./cmd/oci-pull
+            go build -v -trimpath -o ../../dist/termux-compose-android-arm64 ./cmd/termux-compose
+          )
 
       - name: Record binary metadata
         run: |
