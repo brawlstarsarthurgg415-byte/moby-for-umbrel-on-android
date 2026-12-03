@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -223,11 +224,206 @@ func (l *Lab) dockerAPIReady() bool {
 }
 
 func (l *Lab) imagePaths() (string, string) {
-	// Keep the previous generic image and overlay untouched as a recovery
-	// backup. The smaller genericcloud image gets its own backing file and
-	// overlay so qcow2 never points at a replaced backing image.
+	// Keep all previous images and overlays untouched as recovery backups.
 	return filepath.Join(l.cfg.Root, "images", "debian-13-genericcloud-arm64-base.qcow2"),
-		filepath.Join(l.cfg.Root, "images", "vm-lab-genericcloud.qcow2")
+		filepath.Join(l.cfg.Root, "images", "vm-lab-genericcloud-termux.qcow2")
+}
+
+func (l *Lab) preparedImagePath(source string) string {
+	return strings.TrimSuffix(source, ".qcow2") + "-termux.raw"
+}
+
+func patchTermuxFstab(content string) (string, bool) {
+	lines := strings.Split(content, "\n")
+	changed := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) < 4 || fields[1] != "/boot/efi" {
+			continue
+		}
+		fields[0] = "/dev/vda15"
+		options := strings.Split(fields[3], ",")
+		for _, required := range []string{"nofail", "x-systemd.device-timeout=5s"} {
+			found := false
+			for _, option := range options {
+				if option == required {
+					found = true
+					break
+				}
+			}
+			if !found {
+				options = append(options, required)
+			}
+		}
+		fields[3] = strings.Join(options, ",")
+		lines[i] = strings.Join(fields, "\t")
+		changed = true
+	}
+	return strings.Join(lines, "\n"), changed
+}
+
+func largestGPTPartition(imagePath string) (uint64, uint64, error) {
+	file, err := os.Open(imagePath)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer file.Close()
+
+	header := make([]byte, 512)
+	if _, err := file.ReadAt(header, 512); err != nil {
+		return 0, 0, fmt.Errorf("read GPT header: %w", err)
+	}
+	if string(header[:8]) != "EFI PART" {
+		return 0, 0, errors.New("Debian image has no valid GPT partition table")
+	}
+	entriesLBA := binary.LittleEndian.Uint64(header[72:80])
+	entryCount := binary.LittleEndian.Uint32(header[80:84])
+	entrySize := binary.LittleEndian.Uint32(header[84:88])
+	if entryCount == 0 || entryCount > 4096 || entrySize < 128 || entrySize > 1024 {
+		return 0, 0, errors.New("Debian image GPT partition table has invalid dimensions")
+	}
+	tableSize := uint64(entryCount) * uint64(entrySize)
+	if tableSize > 4<<20 {
+		return 0, 0, errors.New("Debian image GPT partition table exceeds safety limit")
+	}
+	table := make([]byte, int(tableSize))
+	if _, err := file.ReadAt(table, int64(entriesLBA)*512); err != nil {
+		return 0, 0, fmt.Errorf("read GPT partition entries: %w", err)
+	}
+
+	var bestStart, bestCount uint64
+	for i := uint32(0); i < entryCount; i++ {
+		entry := table[int(i*entrySize):int((i+1)*entrySize)]
+		if strings.Trim(string(entry[:16]), "\x00") == "" {
+			continue
+		}
+		start := binary.LittleEndian.Uint64(entry[32:40])
+		end := binary.LittleEndian.Uint64(entry[40:48])
+		if end < start {
+			continue
+		}
+		count := end - start + 1
+		if count > bestCount {
+			bestStart, bestCount = start, count
+		}
+	}
+	if bestCount == 0 {
+		return 0, 0, errors.New("Debian image has no usable root partition")
+	}
+	return bestStart, bestCount, nil
+}
+
+func runImageCommand(ctx context.Context, name string, args ...string) error {
+	cmd := exec.CommandContext(ctx, name, args...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+func sha256File(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func (l *Lab) prepareBaseImage(ctx context.Context, source string) (string, error) {
+	prepared := l.preparedImagePath(source)
+	marker := prepared + ".source.sha256"
+	sourceHash, err := sha256File(source)
+	if err != nil {
+		return "", fmt.Errorf("hash verified Debian base image: %w", err)
+	}
+	if markerData, err := os.ReadFile(marker); err == nil && strings.TrimSpace(string(markerData)) == sourceHash {
+		if info, statErr := os.Stat(prepared); statErr == nil && info.Size() > 0 {
+			return prepared, nil
+		}
+	}
+
+	if _, err := exec.LookPath("debugfs"); err != nil {
+		return "", errors.New("debugfs not found; install e2fsprogs in Termux to prepare the Debian VM image")
+	}
+	if _, err := exec.LookPath("dd"); err != nil {
+		return "", errors.New("dd not found; install coreutils in Termux to prepare the Debian VM image")
+	}
+
+	tempDir, err := os.MkdirTemp(filepath.Dir(source), ".vmlab-image-prepare-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tempDir)
+	raw := filepath.Join(tempDir, "disk.raw")
+	rootfs := filepath.Join(tempDir, "rootfs.img")
+	fstabSource := filepath.Join(tempDir, "fstab.source")
+	fstabPatched := filepath.Join(tempDir, "fstab.patched")
+
+	if err := runImageCommand(ctx, l.cfg.QEMUImg, "convert", "-O", "raw", "-S", "4096", source, raw); err != nil {
+		return "", fmt.Errorf("convert Debian image for offline fstab preparation: %w", err)
+	}
+	start, count, err := largestGPTPartition(raw)
+	if err != nil {
+		return "", err
+	}
+	if err := runImageCommand(ctx, "dd", "if="+raw, "of="+rootfs, "bs=512", "skip="+strconv.FormatUint(start, 10), "count="+strconv.FormatUint(count, 10), "conv=sparse", "status=none"); err != nil {
+		return "", fmt.Errorf("extract Debian root partition for fstab preparation: %w", err)
+	}
+	if err := runImageCommand(ctx, "debugfs", "-R", "dump /etc/fstab "+fstabSource, rootfs); err != nil {
+		return "", fmt.Errorf("read Debian /etc/fstab: %w", err)
+	}
+	fstabData, err := os.ReadFile(fstabSource)
+	if err != nil {
+		return "", err
+	}
+	patchedFstab, changed := patchTermuxFstab(string(fstabData))
+	if changed {
+		if err := os.WriteFile(fstabPatched, []byte(patchedFstab), 0600); err != nil {
+			return "", err
+		}
+		for _, args := range [][]string{
+			{"-w", "-R", "rm /etc/fstab", rootfs},
+			{"-w", "-R", "write " + fstabPatched + " /etc/fstab", rootfs},
+			{"-w", "-R", "set_inode_field /etc/fstab mode 0100644", rootfs},
+			{"-w", "-R", "set_inode_field /etc/fstab uid 0", rootfs},
+			{"-w", "-R", "set_inode_field /etc/fstab gid 0", rootfs},
+		} {
+			if err := runImageCommand(ctx, "debugfs", args...); err != nil {
+				return "", fmt.Errorf("patch Debian /etc/fstab for Termux: %w", err)
+			}
+		}
+		if err := runImageCommand(ctx, "dd", "if="+rootfs, "of="+raw, "bs=512", "seek="+strconv.FormatUint(start, 10), "conv=notrunc,sparse", "status=none"); err != nil {
+			return "", fmt.Errorf("write patched Debian root partition: %w", err)
+		}
+	}
+
+	preparedTmp := prepared + ".tmp"
+	_ = os.Remove(preparedTmp)
+	if err := os.Rename(raw, preparedTmp); err != nil {
+		return "", err
+	}
+	if err := os.Rename(preparedTmp, prepared); err != nil {
+		_ = os.Remove(preparedTmp)
+		return "", err
+	}
+	if err := os.Chmod(prepared, 0600); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(marker, []byte(sourceHash+"\n"), 0600); err != nil {
+		return "", fmt.Errorf("save prepared Debian image marker: %w", err)
+	}
+	l.cfg.Logger.Printf("prepared Debian ARM64 base image for Termux (EFI mount uses /dev/vda15 with nofail)")
+	return prepared, nil
 }
 
 func firstFile(candidates []string) (string, error) {
@@ -412,7 +608,7 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		// PARTUUID is absent from the resized qcow2 overlay. Remove that stale
 		// optional boot mount on every boot, before local service provisioning.
 		"bootcmd:",
-		"  - sed -i '\\|[[:space:]]/boot/efi[[:space:]]|d' /etc/fstab",
+		"  - sed -i '\\|[[:space:]]/boot/efi[[:space:]]|{s|^[^[:space:]]*|/dev/vda15|;s|defaults,umask=077|defaults,umask=077,nofail,x-systemd.device-timeout=5s|;}' /etc/fstab",
 		"  - systemctl daemon-reload || true",
 		"  - systemctl reset-failed boot-efi.mount local-fs.target || true",
 		"  - systemctl start local-fs.target || true",
@@ -439,7 +635,7 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"runcmd:",
 		// Repeat the fstab cleanup in the final stage as a recovery guard, then
 		// mount the shared directory and enable the guest services.
-		"  - sed -i '\\|[[:space:]]/boot/efi[[:space:]]|d' /etc/fstab",
+		"  - sed -i '\\|[[:space:]]/boot/efi[[:space:]]|{s|^[^[:space:]]*|/dev/vda15|;s|defaults,umask=077|defaults,umask=077,nofail,x-systemd.device-timeout=5s|;}' /etc/fstab",
 		"  - systemctl daemon-reload || true",
 		"  - systemctl reset-failed boot-efi.mount local-fs.target || true",
 		"  - systemctl start local-fs.target || true",
@@ -518,7 +714,7 @@ func (l *Lab) stopSeedServer() {
 
 func (l *Lab) ensureOverlay(ctx context.Context, base, overlay string) error {
 	if _, err := os.Stat(overlay); errors.Is(err, os.ErrNotExist) {
-		cmd := exec.CommandContext(ctx, l.cfg.QEMUImg, "create", "-f", "qcow2", "-F", "qcow2", "-b", base, overlay)
+		cmd := exec.CommandContext(ctx, l.cfg.QEMUImg, "create", "-f", "qcow2", "-F", "raw", "-b", base, overlay)
 		if output, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("create shared VM Lab disk: %w: %s", err, strings.TrimSpace(string(output)))
 		}
@@ -626,7 +822,9 @@ func (l *Lab) startGuest(ctx context.Context) error {
 	base, overlay := l.imagePaths()
 	l.cfg.Logger.Printf("checking pinned Debian ARM64 base image at %s", l.cfg.ImageURL)
 	if err := l.downloadBase(ctx, base); err != nil { return err }
-	if err := l.ensureOverlay(ctx, base, overlay); err != nil { return err }
+	preparedBase, err := l.prepareBaseImage(ctx, base)
+	if err != nil { return err }
+	if err := l.ensureOverlay(ctx, preparedBase, overlay); err != nil { return err }
 	vars := filepath.Join(l.cfg.Root, "runtime", "uefi-vars.fd")
 	if _, err := os.Stat(vars); errors.Is(err, os.ErrNotExist) {
 		if err := copyFile(varsSource, vars); err != nil { return fmt.Errorf("copy UEFI variable store: %w", err) }
