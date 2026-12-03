@@ -405,6 +405,11 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"disable_root: true",
 		"package_update: true",
 		"package_upgrade: false",
+		// Some Debian cloud-image revisions retain an EFI mount in fstab whose
+		// PARTUUID is absent from the resized qcow2 overlay. Remove that stale
+		// optional boot mount on every boot, before local service provisioning.
+		"bootcmd:",
+		"  - sed -i '\\|[[:space:]]/boot/efi[[:space:]]|d' /etc/fstab",
 		"packages:",
 		"  - docker.io",
 		"  - docker-compose",
@@ -425,6 +430,9 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"    content: |",
 		"      termuxhome " + l.cfg.Home + " 9p trans=virtio,version=9p2000.L,cache=loose,nofail,_netdev 0 0",
 		"runcmd:",
+		// Repeat the fstab cleanup in the final stage as a recovery guard, then
+		// mount the shared directory and enable the guest services.
+		"  - sed -i '\\|[[:space:]]/boot/efi[[:space:]]|d' /etc/fstab",
 		// Use plain shell-command scalars instead of YAML flow sequences. This
 		// avoids cloud-init parsing failures on the Debian ARM64 guest.
 		"  - mkdir -p " + l.cfg.Home,
@@ -460,7 +468,7 @@ func (l *Lab) startSeedServer(publicKey string) (string, error) {
 	}
 	// Bump the NoCloud instance ID when provisioning changes so cloud-init
 	// does not reuse a cached, previously invalid user-data document.
-	metaData := "instance-id: umbrel-vm-lab-02\nlocal-hostname: umbrel-vm-lab\n"
+	metaData := "instance-id: umbrel-vm-lab-03\nlocal-hostname: umbrel-vm-lab\n"
 	prefix := "/" + token + "/"
 	mux.HandleFunc(prefix+"user-data", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/cloud-config")
