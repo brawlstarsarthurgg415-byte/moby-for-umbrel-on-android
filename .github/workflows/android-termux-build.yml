@@ -96,7 +96,6 @@ jobs:
         run: |
           mkdir -p dist
           go build -v -trimpath -o dist/dockerd-android-arm64 ./cmd/dockerd
-          go build -v -trimpath -o dist/dockerd-android-arm64 ./cmd/dockerd
           (
             cd platforms/android-termux
             go build -v -trimpath -o ../../dist/android-compat-probe ./cmd/compat-probe
