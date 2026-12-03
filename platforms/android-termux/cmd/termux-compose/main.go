@@ -282,11 +282,6 @@ func envMap() map[string]string {
 		k, v, _ := strings.Cut(e, "=")
 		env[k] = v
 	}
-	if referenced["GATEWAY_IP"] {
-		// QEMU user networking exposes the Android host at 10.0.2.2 from
-		// the Debian guest; the upstream umbrelOS bridge address is not valid here.
-		env["GATEWAY_IP"] = "10.0.2.2"
-	}
 	return env
 }
 
@@ -321,7 +316,7 @@ var vmLabDefaultEnvironment = map[string]bool{
 }
 
 func vmLabEnvironment(o opts) (map[string]string, error) {
-	// Forward only variables actually envAllowlist by the Compose documents.
+	// Forward only variables actually referenced by the Compose documents.
 	// Passing the entire Termux environment would unnecessarily expose unrelated
 	// process credentials to the guest Docker daemon.
 	envAllowlist := make(map[string]bool, len(vmLabDefaultEnvironment))
@@ -339,6 +334,11 @@ func vmLabEnvironment(o opts) (map[string]string, error) {
 		if envAllowlist[key] {
 			env[key] = value
 		}
+	}
+	if envAllowlist["GATEWAY_IP"] {
+		// QEMU user networking exposes the Android host at 10.0.2.2 from
+		// the Debian guest; the upstream umbrelOS bridge address is not valid here.
+		env["GATEWAY_IP"] = "10.0.2.2"
 	}
 	return env, nil
 }
