@@ -48,7 +48,7 @@ func TestImagePathsUseDedicatedGenericCloudDiskAndPreserveLegacyDisk(t *testing.
 	if filepath.Base(base) != "debian-13-genericcloud-arm64-base.qcow2" {
 		t.Fatalf("unexpected Debian base image path: %s", base)
 	}
-	if filepath.Base(overlay) != "vm-lab-genericcloud-termux.qcow2" {
+	if filepath.Base(overlay) != "vm-lab-genericcloud-termux-v2.qcow2" {
 		t.Fatalf("unexpected VM overlay path: %s", overlay)
 	}
 	legacy := filepath.Join(lab.cfg.Root, "images", "vm-lab.qcow2")
