@@ -122,7 +122,10 @@ func TestSeedMetadataHasInstanceID(t *testing.T) {
 	}
 	defer lab.stopSeedServer()
 
-	response, err := http.Get(seedURL + "meta-data")
+	// 10.0.2.2 is the QEMU guest alias. The host-side unit test must
+	// reach the same listener through loopback while preserving its port.
+	hostSeedURL := strings.Replace(seedURL, "10.0.2.2", "127.0.0.1", 1)
+	response, err := http.Get(hostSeedURL + "meta-data")
 	if err != nil {
 		t.Fatal(err)
 	}
