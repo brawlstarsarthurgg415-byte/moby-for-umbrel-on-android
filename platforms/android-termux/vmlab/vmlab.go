@@ -164,7 +164,7 @@ func New(cfg Config) (*Lab, error) {
 		cfg.DiskGiB = defaultDiskGiB
 	}
 	if cfg.BootTimeout == 0 {
-		cfg.BootTimeout = 40 * time.Minute
+		cfg.BootTimeout = 90 * time.Minute
 	}
 	if cfg.RAMMiB < 768 || cfg.RAMMiB > 2048 {
 		return nil, errors.New("VM Lab RAM must be between 768 and 2048 MiB")
@@ -797,7 +797,6 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"packages:",
 		"  - docker.io",
 		"  - docker-compose",
-		"  - qemu-user-binfmt",
 		"  - socat",
 		"  - openssh-server",
 		"  - rsync",
@@ -856,7 +855,7 @@ func (l *Lab) createSeedISO(publicKey string) (string, error) {
 	}
 	files := map[string]string{
 		"user-data":      userData,
-		"meta-data":      "instance-id: umbrel-vm-lab-10\nlocal-hostname: umbrel-vm-lab\n",
+		"meta-data":      "instance-id: umbrel-vm-lab-11\nlocal-hostname: umbrel-vm-lab\n",
 		"network-config": networkConfig,
 	}
 	for name, contents := range files {

@@ -211,6 +211,9 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 			t.Fatalf("cloud-init user-data missing %q", expected)
 		}
 	}
+	if strings.Contains(userData, "qemu-user-binfmt") {
+		t.Fatal("VM Lab must not install qemu-user-binfmt unless cross-architecture emulation is explicitly requested")
+	}
 	if strings.Contains(userData, "bootcmd:") || strings.Contains(userData, "systemctl default") {
 		t.Fatal("cloud-init must not re-enter the systemd default target during init-local")
 	}
@@ -239,7 +242,7 @@ func TestNoCloudSeedContainsLocalMetadataAndDHCPNetworkConfig(t *testing.T) {
 		}
 	}
 	for name, expected := range map[string]string{
-		"meta-data":      "instance-id: umbrel-vm-lab-10",
+		"meta-data":      "instance-id: umbrel-vm-lab-11",
 		"network-config": "name: eth0\n    subnets:\n      - type: dhcp",
 	} {
 		data, err := os.ReadFile(filepath.Join(lab.cfg.Root, "runtime", "cidata", name))
