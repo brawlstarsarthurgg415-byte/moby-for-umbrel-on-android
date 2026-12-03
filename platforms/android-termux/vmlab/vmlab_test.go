@@ -105,6 +105,10 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 		"docker-compose",
 		"bootcmd:",
 		"sed -i '\\|[[:space:]]/boot/efi[[:space:]]|d' /etc/fstab",
+		"systemctl daemon-reload",
+		"systemctl reset-failed boot-efi.mount local-fs.target",
+		"systemctl start local-fs.target",
+		"systemctl default",
 		"docker.service.d/10-vm-lab.conf",
 		"tcp://0.0.0.0:2375",
 		"termuxhome " + lab.cfg.Home + " 9p",
@@ -136,7 +140,7 @@ func TestSeedMetadataHasInstanceID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "instance-id: umbrel-vm-lab-03") {
+	if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "instance-id: umbrel-vm-lab-04") {
 		t.Fatalf("invalid NoCloud metadata: status=%d body=%q", response.StatusCode, body)
 	}
 }
