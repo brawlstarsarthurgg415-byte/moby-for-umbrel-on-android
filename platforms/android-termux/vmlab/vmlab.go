@@ -164,7 +164,7 @@ func New(cfg Config) (*Lab, error) {
 		cfg.DiskGiB = defaultDiskGiB
 	}
 	if cfg.BootTimeout == 0 {
-		cfg.BootTimeout = 20 * time.Minute
+		cfg.BootTimeout = 40 * time.Minute
 	}
 	if cfg.RAMMiB < 768 || cfg.RAMMiB > 2048 {
 		return nil, errors.New("VM Lab RAM must be between 768 and 2048 MiB")
