@@ -226,11 +226,11 @@ func (l *Lab) dockerAPIReady() bool {
 func (l *Lab) imagePaths() (string, string) {
 	// Keep all previous images and overlays untouched as recovery backups.
 	return filepath.Join(l.cfg.Root, "images", "debian-13-genericcloud-arm64-base.qcow2"),
-		filepath.Join(l.cfg.Root, "images", "vm-lab-genericcloud-termux.qcow2")
+		filepath.Join(l.cfg.Root, "images", "vm-lab-genericcloud-termux-v2.qcow2")
 }
 
 func (l *Lab) preparedImagePath(source string) string {
-	return strings.TrimSuffix(source, ".qcow2") + "-termux.raw"
+	return strings.TrimSuffix(source, ".qcow2") + "-termux-v2.raw"
 }
 
 func patchTermuxFstab(content string) (string, bool) {
