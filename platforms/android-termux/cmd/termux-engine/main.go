@@ -36,9 +36,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("resolve Termux home: %v", err)
 	}
+	share := os.Getenv("UMBREL_DATA_DIR")
+	if share == "" { share = filepath.Join(home, "umbrel-data") }
 	lab, err := vmlab.New(vmlab.Config{
 		Root: filepath.Join(*root, "vm-lab"),
-		Home: filepath.Join(home, "umbrel-data"),
+		Home: share,
 		RAMMiB: *ram,
 		CPUs: *cpus,
 		DiskGiB: *disk,
