@@ -40,6 +40,14 @@ for attempt in $(seq 1 600); do
     fi
     exit 1
   fi
+  if (( attempt % 30 == 0 )); then
+    echo "Still waiting for Debian guest Docker (attempt $attempt/600). Supervisor log:"
+    tail -n 30 "$LOG" || true
+    if [[ -f "$ROOT/vm-lab/logs/guest-serial.log" ]]; then
+      echo "Latest Debian guest serial output:"
+      tail -n 35 "$ROOT/vm-lab/logs/guest-serial.log"
+    fi
+  fi
   sleep 2
 done
 if [[ "$READY" != 1 ]]; then

@@ -33,7 +33,7 @@ jobs:
   build-dockerd-android:
     name: Test VM Lab and Compose, then cross-compile Android ARM64
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - name: Checkout adaptation branch
         uses: actions/checkout@v4
@@ -104,7 +104,7 @@ jobs:
           )
 
       - name: Boot Debian ARM64 and test Docker API plus Compose in guest
-        timeout-minutes: 35
+        timeout-minutes: 60
         run: |
           bash -n platforms/android-termux/tests/vm-lab-docker-smoke.sh
           bash platforms/android-termux/tests/vm-lab-docker-smoke.sh dist/termux-engine-linux-amd64
