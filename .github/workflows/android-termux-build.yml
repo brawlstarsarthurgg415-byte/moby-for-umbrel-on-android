@@ -51,6 +51,11 @@ jobs:
           go version
           go tool dist list | grep -E '^android/arm64$'
 
+      - name: Install xorriso for NoCloud seed unit tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xorriso
+
       - name: Check VM Lab and Compose formatting
         run: |
           bash -n platforms/android-termux/probe.sh platforms/android-termux/stack-audit.sh
@@ -82,7 +87,7 @@ jobs:
       - name: Install QEMU ARM64 and UEFI smoke-test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-arm qemu-utils qemu-efi-aarch64 openssh-client curl xorriso
+          sudo apt-get install -y qemu-system-arm qemu-utils qemu-efi-aarch64 openssh-client curl
           command -v qemu-system-aarch64
           test -s /usr/share/AAVMF/AAVMF_CODE.fd
           test -s /usr/share/AAVMF/AAVMF_VARS.fd
