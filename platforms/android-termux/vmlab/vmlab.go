@@ -914,9 +914,12 @@ func (l *Lab) qemuArguments(code, vars, overlay, seedISO string) []string {
 		"-drive", "if=pflash,format=raw,readonly=on,file=" + code,
 		"-drive", "if=pflash,format=raw,file=" + vars,
 		"-drive", "if=none,id=labdisk,format=qcow2,file=" + overlay,
-		"-device", "virtio-blk-device,drive=labdisk",
+		// UEFI firmware can enumerate the PCI VirtIO block controller on the
+		// ARM virt machine. The MMIO-only device variant is not boot-discoverable
+		// by the AAVMF firmware used on common Termux and CI hosts.
+		"-device", "virtio-blk-pci,drive=labdisk",
 		"-drive", "if=none,id=cidata,format=raw,readonly=on,file=" + seedISO,
-		"-device", "virtio-blk-device,drive=cidata",
+		"-device", "virtio-blk-pci,drive=cidata",
 		"-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:2376-:2375",
 		"-device", "virtio-net-device,netdev=net0",
 		"-virtfs", "local,path=" + l.cfg.Home + ",mount_tag=termuxhome,security_model=none,id=termuxhome",

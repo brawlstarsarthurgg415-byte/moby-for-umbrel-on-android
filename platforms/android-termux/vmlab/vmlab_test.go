@@ -283,8 +283,9 @@ func TestQemuArgumentsUseOnePersistentGuestAndLoopbackControlPorts(t *testing.T)
 		"security_model=none",
 		"ds=nocloud",
 		"file=/lab/runtime/cidata.iso",
+		"virtio-blk-pci,drive=labdisk",
 		"drive=cidata",
-		"virtio-blk-device,drive=cidata",
+		"virtio-blk-pci,drive=cidata",
 		"vm-lab.qcow2",
 	} {
 		if !strings.Contains(args, expected) {
