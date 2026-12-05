@@ -196,6 +196,15 @@ func TestCloudInitDeclaresDockerComposeAndSharedHomeMount(t *testing.T) {
 	if !strings.Contains(userData, "  - mkdir -p "+lab.cfg.Home+"\n") {
 		t.Fatal("cloud-init mkdir shell command is missing or malformed")
 	}
+	if strings.Contains(userData, "append: true") {
+		t.Fatal("cloud-init must not append a duplicate shared-home entry to /etc/fstab")
+	}
+	if !strings.Contains(userData, "awk '$2 != \""+lab.cfg.Home+"\"' /etc/fstab") {
+		t.Fatal("cloud-init must remove an existing shared-home fstab entry before adding it")
+	}
+	if strings.Count(userData, "termuxhome "+lab.cfg.Home+" 9p") != 1 {
+		t.Fatal("cloud-init must declare exactly one shared-home mount")
+	}
 	for _, expected := range []string{
 		"#cloud-config",
 		"ssh_authorized_keys:",

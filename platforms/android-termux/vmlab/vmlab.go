@@ -801,21 +801,21 @@ func (l *Lab) cloudInitUserData(publicKey string) string {
 		"      [Service]",
 		"      ExecStart=",
 		"      ExecStart=/usr/sbin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock -H tcp://0.0.0.0:2375",
-		"  - path: /etc/fstab",
-		"    permissions: \"0644\"",
-		"    append: true",
-		"    content: |",
-		"      termuxhome " + l.cfg.Home + " 9p trans=virtio,version=9p2000.L,cache=loose,nofail,_netdev 0 0",
 		"runcmd:",
 		// The base image has its unused EFI fstab entry removed offline. Keep
 		// first-boot commands limited to share setup and service provisioning.
 		// Use plain shell-command scalars instead of YAML flow sequences. This
 		// avoids cloud-init parsing failures on the Debian ARM64 guest.
+		"  - mkdir -p " + l.cfg.Home,
+		// Normalize this mountpoint before adding it. The seed can be replayed
+		// after an interrupted first boot, so appending a duplicate fstab line
+		// would make systemd-fstab-generator fail on the next boot.
+		"  - awk '$2 != \"" + l.cfg.Home + "\"' /etc/fstab > /etc/fstab.vm-lab && cat /etc/fstab.vm-lab > /etc/fstab && rm /etc/fstab.vm-lab",
+		"  - printf '%s\\n' 'termuxhome " + l.cfg.Home + " 9p trans=virtio,version=9p2000.L,cache=loose,nofail,_netdev 0 0' >> /etc/fstab",
+		"  - mount -a || true",
 		"  - apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update",
 		"  - DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose socat openssh-server rsync",
 		"  - usermod -aG docker umbrel",
-		"  - mkdir -p " + l.cfg.Home,
-		"  - mount -a || true",
 		"  - mkdir -p /usr/libexec/docker/cli-plugins",
 		"  - ln -sf /usr/bin/docker-compose /usr/libexec/docker/cli-plugins/docker-compose",
 		"  - systemctl daemon-reload",
