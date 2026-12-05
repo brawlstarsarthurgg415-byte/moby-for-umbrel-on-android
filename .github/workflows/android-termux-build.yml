@@ -1,10 +1,22 @@
-name: Android Termux build probe
+name: VM Lab focused Android build
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches:
+      - android-termux
+    paths:
+      - 'cmd/dockerd/**'
+      - 'daemon/**'
+      - 'vendor/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'platforms/android-termux/**'
+      - '.github/workflows/android-termux-build.yml'
   push:
     branches:
       - android-termux
+      - feature/android-vm-lab-compose-integration
     paths:
       - 'cmd/dockerd/**'
       - 'daemon/**'
@@ -19,14 +31,14 @@ permissions:
 
 jobs:
   build-dockerd-android:
-    name: Test compatibility adapter and cross-compile Android ARM64
+    name: Test VM Lab and Compose, then cross-compile Android ARM64
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - name: Checkout adaptation branch
         uses: actions/checkout@v4
         with:
-          ref: android-termux
+          ref: ${{ github.head_ref || github.ref_name }}
 
       - name: Set up Go from go.mod
         uses: actions/setup-go@v5
@@ -39,69 +51,72 @@ jobs:
           go version
           go tool dist list | grep -E '^android/arm64$'
 
-      - name: Check formatting, shell syntax, and compatibility policy
+      - name: Install xorriso for NoCloud seed unit tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xorriso
+
+      - name: Check VM Lab and Compose formatting
         run: |
           bash -n platforms/android-termux/probe.sh platforms/android-termux/stack-audit.sh
-          gofmt -w platforms/android-termux/engine/*.go platforms/android-termux/vmlab/*.go platforms/android-termux/cmd/termux-engine/*.go platforms/android-termux/cmd/oci-pull/*.go platforms/android-termux/oci/*.go platforms/android-termux/appcompat/*.go platforms/android-termux/cmd/app-compat-probe/*.go
-          test -z "$(gofmt -l platforms/android-termux/compat/*.go platforms/android-termux/cmd/compat-probe/*.go platforms/android-termux/engine/*.go platforms/android-termux/vmlab/*.go platforms/android-termux/cmd/termux-engine/*.go platforms/android-termux/cmd/oci-pull/*.go platforms/android-termux/oci/*.go platforms/android-termux/appcompat/*.go platforms/android-termux/cmd/app-compat-probe/*.go)"
-          go test ./platforms/android-termux/compat
-          go test ./platforms/android-termux/appcompat
-          go test ./platforms/android-termux/engine
-          go test ./platforms/android-termux/vmlab
-          go test ./platforms/android-termux/oci
-          go test ./platforms/android-termux/cmd/termux-engine
-          go test ./platforms/android-termux/cmd/oci-pull
-          go test ./platforms/android-termux/cmd/app-compat-probe
+          gofmt -w platforms/android-termux/compose/*.go platforms/android-termux/vmlab/*.go platforms/android-termux/cmd/termux-engine/*.go platforms/android-termux/cmd/termux-compose/*.go
+          test -z "$(gofmt -l platforms/android-termux/compose/*.go platforms/android-termux/vmlab/*.go platforms/android-termux/cmd/termux-engine/*.go platforms/android-termux/cmd/termux-compose/*.go)"
+          (
+            cd platforms/android-termux
+            go test ./compose ./vmlab ./cmd/termux-engine ./cmd/termux-compose
+          )
 
-      - name: Run read-only ecosystem inventory on CI host
-        env:
-          STACK_AUDIT_OUTPUT: ${{ github.workspace }}/stack-audit-ci.txt
-        run: |
-          bash platforms/android-termux/stack-audit.sh "${{ github.workspace }}"
-          test -s stack-audit-ci.txt
-
-      - name: Verify compatibility probe flags before cross-compiling
-        run: |
-          go run ./platforms/android-termux/cmd/compat-probe -h > /tmp/probe-help.txt 2>&1
-          grep -q -- '-active-namespaces' /tmp/probe-help.txt
-          grep -q -- '-json' /tmp/probe-help.txt
-          go run ./platforms/android-termux/cmd/compat-probe -active-namespaces -json > /tmp/probe.json
-          grep -q '"namespace_create"' /tmp/probe.json
-          python3 -m json.tool /tmp/probe.json > /dev/null
-
-      - name: Build Android ARM64 binaries
+      - name: Build VM Lab and Compose for Android ARM64
         env:
           GOOS: android
           GOARCH: arm64
           CGO_ENABLED: '0'
         run: |
           mkdir -p dist
-          go build -v -trimpath -o dist/dockerd-android-arm64 ./cmd/dockerd
-          go build -v -trimpath -o dist/android-compat-probe ./platforms/android-termux/cmd/compat-probe
-          go build -v -trimpath -o dist/android-app-compat-probe ./platforms/android-termux/cmd/app-compat-probe
-          go build -v -trimpath -o dist/termux-engine-android-arm64 ./platforms/android-termux/cmd/termux-engine
-          go build -v -trimpath -o dist/tme-oci-pull-android-arm64 ./platforms/android-termux/cmd/oci-pull
+          (
+            cd platforms/android-termux
+            go build -v -trimpath -o ../../dist/termux-engine-android-arm64 ./cmd/termux-engine
+            go build -v -trimpath -o ../../dist/termux-compose-android-arm64 ./cmd/termux-compose
+          )
 
       - name: Record binary metadata
         run: |
-          file dist/dockerd-android-arm64 dist/android-compat-probe dist/android-app-compat-probe dist/termux-engine-android-arm64 dist/tme-oci-pull-android-arm64
-          ls -lh dist/dockerd-android-arm64 dist/android-compat-probe dist/android-app-compat-probe dist/termux-engine-android-arm64 dist/tme-oci-pull-android-arm64
+          file dist/termux-engine-android-arm64 dist/termux-compose-android-arm64
+          ls -lh dist/termux-engine-android-arm64 dist/termux-compose-android-arm64
+
+      - name: Install QEMU ARM64 and UEFI smoke-test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm qemu-utils qemu-efi-aarch64 openssh-client curl
+          command -v qemu-system-aarch64
+          test -s /usr/share/AAVMF/AAVMF_CODE.fd
+          test -s /usr/share/AAVMF/AAVMF_VARS.fd
+
+      - name: Build Linux host supervisor for end-to-end guest test
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          (
+            cd platforms/android-termux
+            go build -v -trimpath -o ../../dist/termux-engine-linux-amd64 ./cmd/termux-engine
+          )
+
+      - name: Boot Debian ARM64 and test Docker API plus Compose in guest
+        timeout-minutes: 60
+        run: |
+          bash -n platforms/android-termux/tests/vm-lab-docker-smoke.sh
+          bash platforms/android-termux/tests/vm-lab-docker-smoke.sh dist/termux-engine-linux-amd64
 
       - name: Upload Android ARM64 candidates
         uses: actions/upload-artifact@v4
         with:
           name: moby-android-termux-probe
           path: |
-            dist/dockerd-android-arm64
-            dist/android-compat-probe
-            dist/android-app-compat-probe
             dist/termux-engine-android-arm64
-            dist/tme-oci-pull-android-arm64
-            platforms/android-termux/engine/README.md
-            platforms/android-termux/oci/README.md
-            platforms/android-termux/probe.sh
-            platforms/android-termux/stack-audit.sh
-            platforms/android-termux/COMPATIBILITY.md
-            platforms/android-termux/TEST_MATRIX.md
+            dist/termux-compose-android-arm64
+            platforms/android-termux/vmlab/README.md
+            platforms/android-termux/TERMUX_COMPOSE.md
           if-no-files-found: error
           retention-days: 7
