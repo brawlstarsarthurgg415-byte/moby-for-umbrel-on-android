@@ -82,7 +82,7 @@ jobs:
       - name: Install QEMU ARM64 and UEFI smoke-test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-arm qemu-utils qemu-efi-aarch64 openssh-client curl
+          sudo apt-get install -y qemu-system-arm qemu-utils qemu-efi-aarch64 openssh-client curl xorriso
           command -v qemu-system-aarch64
           test -s /usr/share/AAVMF/AAVMF_CODE.fd
           test -s /usr/share/AAVMF/AAVMF_VARS.fd
