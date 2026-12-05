@@ -21,29 +21,38 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "Waiting for Debian ARM64 guest and Docker API..."
+echo "Waiting for Debian ARM64 guest and Docker API readiness..."
 READY=0
 for attempt in $(seq 1 600); do
-  if curl -fsS --max-time 2 "$API/_ping" 2>/dev/null | grep -qx 'OK'; then
-    READY=1
-    break
+  # /_ping belongs to the host supervisor; /version is proxied to dockerd
+  # inside Debian and is the actual guest-service readiness signal.
+  if curl -fsS --max-time 2 "$API/version" -o "$WORK/docker-version.json" 2>/dev/null; then
+    if grep -q '\"Version\"' "$WORK/docker-version.json"; then
+      READY=1
+      break
+    fi
   fi
   if ! kill -0 "$ENGINE_PID" 2>/dev/null; then
-    echo "VM Lab supervisor exited before Docker became ready."
+    echo "VM Lab supervisor exited before guest Docker became ready."
     tail -200 "$LOG"
+    if [[ -f "$ROOT/vm-lab/logs/guest-serial.log" ]]; then
+      tail -200 "$ROOT/vm-lab/logs/guest-serial.log"
+    fi
     exit 1
   fi
   sleep 2
 done
 if [[ "$READY" != 1 ]]; then
-  echo "Timed out waiting for Docker API /_ping."
+  echo "Timed out waiting for guest Docker API /version."
   tail -200 "$LOG"
+  if [[ -f "$ROOT/vm-lab/logs/guest-serial.log" ]]; then
+    tail -200 "$ROOT/vm-lab/logs/guest-serial.log"
+  fi
   exit 1
 fi
 
-echo "Docker API /_ping: OK"
-curl -fsS "$API/version" | tee "$WORK/docker-version.json"
-grep -q '"Version"' "$WORK/docker-version.json"
+echo "Docker guest API /version: OK"
+cat "$WORK/docker-version.json"
 
 KEY="$ROOT/vm-lab/ssh/id_ed25519"
 SSH=(ssh -i "$KEY" -p 2222 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes)
